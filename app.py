@@ -74,9 +74,9 @@ APPROVAL_EXPIRY_DAYS = 7      # itne din me decide na ho to approval expire
 # "id": 0 = abhi pata nahi. Pehli join request aate hi bot khud chat id bhar deta hai.
 # Aap chahe to numeric chat id khud daal sakte ho, jaise -1001234567890.
 FORCE_CHATS = [
-    {"link": "https://t.me/+TTC6I2-zySMxYTNl", "id": 0, "title": "Chat 1"},
-    {"link": "https://t.me/+3c4_n-d9wRczZjI1", "id": 0, "title": "Chat 2"},
-    {"link": "https://t.me/+6AmLTvOy5awyNWVl", "id": 0, "title": "Chat 3"},
+    {"link": "https://t.me/+TTC6I2-zySMxYTNl", "id": -1004350220358, "title": "Chat 1"},
+    {"link": "https://t.me/+3c4_n-d9wRczZjI1", "id": -1004369728463, "title": "Chat 2"},
+    {"link": "https://t.me/+6AmLTvOy5awyNWVl", "id": -1004305138578, "title": "Chat 3"},
 ]
 whitelist = set()       # in users ko upload approval nahi chahiye
 _member_cache = {}      # user_id -> (timestamp, missing chats)
@@ -108,6 +108,7 @@ user_favorites = {}
 banned_users = set()
 approvals = {}          # (user_id, file_name) -> {id, status, reason}
 approvals_by_id = {}    # approval id -> (user_id, file_name)
+join_requests_seen = set()   # (user_id, invite_link) — join request bhej di
 active_users = set()
 admin_ids = {ADMIN_ID, OWNER_ID}
 bot_locked = False
@@ -224,6 +225,8 @@ def init_db():
                      (user_id INTEGER, file_name TEXT, PRIMARY KEY (user_id, file_name))''')
         c.execute('''CREATE TABLE IF NOT EXISTS meta
                      (k TEXT PRIMARY KEY, v TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS join_requests
+                     (user_id INTEGER, link TEXT, at TEXT, PRIMARY KEY (user_id, link))''')
         
         c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
         if ADMIN_ID != OWNER_ID:
@@ -265,6 +268,10 @@ def load_data():
         for ch in FORCE_CHATS:
             if learned.get(ch['link']):
                 ch['id'] = learned[ch['link']]
+
+        c.execute('SELECT user_id, link FROM join_requests')
+        for jr_uid, jr_link in c.fetchall():
+            join_requests_seen.add((jr_uid, (jr_link or '').rstrip('/')))
         
         c.execute('SELECT user_id, file_name, file_type FROM user_files')
         for user_id, file_name, file_type in c.fetchall():
@@ -669,17 +676,22 @@ async def _missing_chats(user_id):
     missing = []
     for ch in FORCE_CHATS:
         cid = ch.get('id') or 0
-        ok = False
-        if cid:
-            try:
-                m = await bot.get_chat_member(cid, user_id)
-                st = m.status
-                ok = st in ('creator', 'administrator', 'member') or (st == 'restricted' and getattr(m, 'is_member', False))
-            except Exception as e:
-                if cid not in _chat_warned:
-                    _chat_warned.add(cid)
-                    logger.warning(f"get_chat_member failed for {cid}: {e}")
-                continue  # bot admin nahi hai / API error — is chat ki wajah se block mat karo
+        link = ch['link'].rstrip('/')
+        if not cid:
+            # chat id abhi pata nahi — agar user ne join request bhej di hai to block mat karo
+            if (user_id, link) in join_requests_seen:
+                continue
+            missing.append(ch)
+            continue
+        try:
+            m = await bot.get_chat_member(cid, user_id)
+            st = m.status
+            ok = st in ('creator', 'administrator', 'member') or (st == 'restricted' and getattr(m, 'is_member', False))
+        except Exception as e:
+            if cid not in _chat_warned:
+                _chat_warned.add(cid)
+                logger.warning(f"get_chat_member failed for {cid}: {e}")
+            continue  # bot admin nahi hai / API error — is chat ki wajah se block mat karo
         if not ok:
             missing.append(ch)
     _member_cache[user_id] = (now, missing)
@@ -691,6 +703,7 @@ def force_join_text(missing):
             f"Bot use karne se pehle in chats me join request bhejo (admin approve karega):\n\n"
             f"{lines}\n\n"
             f"Request bhejne ke baad <b>Check again</b> dabao ya /start bhejo.\n"
+            f"Admin approve karte hi access mil jayega.\n"
             f"Sirf missing chats ka link neeche diya hai.")
 
 def force_join_kb(missing):
@@ -2755,11 +2768,31 @@ async def on_chat_join_request(update: types.ChatJoinRequest):
             link = update.invite_link.invite_link.rstrip('/')
     except Exception:
         pass
+    # yaad rakho ki is user ne request bheji hai
+    try:
+        _db('INSERT OR REPLACE INTO join_requests (user_id, link, at) VALUES (?, ?, ?)',
+            (update.user.id, link, datetime.now().isoformat()))
+        join_requests_seen.add((update.user.id, link))
+    except Exception:
+        pass
+    matched = None
     for ch in FORCE_CHATS:
-        if not ch.get('id') and link and ch['link'].rstrip('/') == link:
-            ch['id'] = chat.id
-            _db('INSERT OR REPLACE INTO force_chats (link, chat_id) VALUES (?, ?)', (ch['link'], chat.id))
-            logger.info(f"Force-join chat id learned: {ch['title']} -> {chat.id}")
+        if link and ch['link'].rstrip('/') == link:
+            matched = ch
+            if not ch.get('id') or ch['id'] != chat.id:
+                ch['id'] = chat.id
+                _db('INSERT OR REPLACE INTO force_chats (link, chat_id) VALUES (?, ?)', (ch['link'], chat.id))
+                _member_cache.clear()
+                logger.info(f"Force-join chat id learned: {ch['title']} -> {chat.id}")
+    if not matched:
+        try:
+            await bot.send_message(OWNER_ID,
+                f"⚠️ <b>Join request mila</b> par invite link FORCE_CHATS se match nahi hua.\n\n"
+                f"Chat: {esc(chat.title or '?')} (<code>{chat.id}</code>)\nLink: <code>{esc(link or '-')}</code>\n\n"
+                f"Set karne ke liye: <code>/setchat N {chat.id}</code> (N = 1/2/3 — /chats se dekho)",
+                parse_mode="HTML")
+        except Exception:
+            pass
     _member_cache.pop(update.user.id, None)
     try:
         await bot.send_message(update.user.id,
@@ -2782,6 +2815,97 @@ async def callback_force_check(callback: types.CallbackQuery):
     await callback.answer("✅ Verified!")
     await safe_edit(callback.message, build_welcome_text(callback.from_user.id, callback.from_user.full_name),
                     get_main_keyboard(callback.from_user.id), parse_mode="HTML")
+
+# ── FORCE CHAT ADMIN TOOLS ───────────────────────────
+@dp.message(Command("chats"))
+async def cmd_force_chats(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    lines = []
+    for i, ch in enumerate(FORCE_CHATS, 1):
+        cid = ch.get('id') or 0
+        lines.append(f"{i}. <b>{esc(ch['title'])}</b> — " + (f"<code>{cid}</code>" if cid else "❓ id unknown"))
+        lines.append(f"   {ch['link']}")
+    text = ("🔐 <b>FORCE JOIN CHATS</b>\n\n" + "\n".join(lines) +
+            "\n\n<b>Set:</b> <code>/setchat N CHAT_ID</code>\n"
+            "Chat ID pata karne ke liye us chat ka koi message bot ko forward karo — bot id bata dega.\n"
+            "Bot ko teeno chats me <b>admin</b> (invite users permission) banana zaroori hai.")
+    await message.answer(text, parse_mode="HTML")
+
+@dp.message(Command("setchat"))
+async def cmd_set_chat(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    args = message.text.split()
+    if len(args) != 3:
+        await message.answer("Usage: /setchat N CHAT_ID  (N = 1/2/3, /chats se dekho)")
+        return
+    try:
+        idx = int(args[1])
+        cid = int(args[2])
+    except ValueError:
+        await message.answer("❌ Invalid input!")
+        return
+    if not (1 <= idx <= len(FORCE_CHATS)):
+        await message.answer("❌ N 1 se 3 ke beech hona chahiye.")
+        return
+    ch = FORCE_CHATS[idx - 1]
+    ch['id'] = cid
+    _db('INSERT OR REPLACE INTO force_chats (link, chat_id) VALUES (?, ?)', (ch['link'], cid))
+    _member_cache.clear()
+    note = ''
+    try:
+        bm = await bot.get_chat_member(cid, bot.id)
+        note = f"\n🤖 Bot status: {bm.status}" + ("" if bm.status in ('administrator', 'creator') else " ⚠️ — bot ko admin banao")
+    except Exception as e:
+        note = f"\n⚠️ Bot is chat me nahi hai ya admin nahi: {esc(e)}"
+    await message.answer(f"✅ {esc(ch['title'])} → <code>{cid}</code> set ho gaya.{note}", parse_mode="HTML")
+
+@dp.message(F.forward_from_chat)
+async def on_forward_from_chat(message: types.Message):
+    if not message.from_user or message.from_user.id not in admin_ids:
+        return
+    ch = message.forward_from_chat
+    await message.answer(
+        f"📌 <b>Forwarded chat</b>\n{esc(ch.title or ch.type)}\nID: <code>{ch.id}</code>\n\n"
+        f"Set karne ke liye: <code>/setchat N {ch.id}</code> (N = 1/2/3 — /chats se dekho)",
+        parse_mode="HTML")
+
+@dp.my_chat_member()
+async def on_my_chat_member(update: types.ChatMemberUpdated):
+    try:
+        chat = update.chat
+        new = update.new_chat_member.status
+        if new not in ('administrator', 'member'):
+            return
+        link = ''
+        try:
+            full = await bot.get_chat(chat.id)
+            link = (full.invite_link or '').rstrip('/')
+        except Exception:
+            pass
+        matched = None
+        for ch in FORCE_CHATS:
+            if link and ch['link'].rstrip('/') == link:
+                matched = ch
+                break
+        if matched and matched.get('id') != chat.id:
+            matched['id'] = chat.id
+            _db('INSERT OR REPLACE INTO force_chats (link, chat_id) VALUES (?, ?)', (matched['link'], chat.id))
+            _member_cache.clear()
+            logger.info(f"Force-join chat id auto-set: {matched['title']} -> {chat.id}")
+        try:
+            await bot.send_message(OWNER_ID,
+                f"📌 Bot {new} → <b>{esc(chat.title or str(chat.id))}</b> (<code>{chat.id}</code>)\n"
+                + (f"✅ Auto-matched to {esc(matched['title'])}\n" if matched else "")
+                + f"Agar ye FORCE_CHATS me se hai: <code>/setchat N {chat.id}</code>",
+                parse_mode="HTML")
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 @dp.callback_query(F.data == "lock_bot")
 async def callback_lock_bot(callback: types.CallbackQuery):
