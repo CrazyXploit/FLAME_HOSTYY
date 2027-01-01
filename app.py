@@ -10,8 +10,13 @@ import sqlite3
 import hashlib
 import json
 import zipfile
+import time
+import html as html_lib
 from datetime import datetime, timedelta
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -46,12 +51,38 @@ except ValueError:
     logger.error("OWNER_ID or ADMIN_ID must be valid integers!")
     raise
 
-YOUR_USERNAME = '@Techno_Telex'
-UPDATE_CHANNEL = 'https://t.me/+6AmLTvOy5awyNWVl'
-YOUTUBE_CHANNEL = 'https://youtube.com/@k1-xtreme?si=yqiPXO_gHwVUaVGD'
-CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
+YOUR_USERNAME = os.getenv('YOUR_USERNAME') or '@techno_telex'
+UPDATE_CHANNEL = os.getenv('UPDATE_CHANNEL') or 'https://t.me/+TTC6I2-zySMxYTNl'
 
-STORAGE_CHANNEL_ID = -1005685697596  # Vortex channel
+# Storage channel — uploaded scripts ka silent backup copy.
+# Numeric channel id (e.g. -1001234567890). 0 = disabled. Bot ko us channel me admin hona chahiye.
+STORAGE_CHANNEL_ID = 0
+
+# Backup channel — DB + uploads ka daily backup yahan jata hai
+BACKUP_CHANNEL_ID = -1005820965563
+
+# Har user ka total storage quota (saari files mila ke)
+USER_STORAGE_LIMIT = 5 * 1024 * 1024  # 5 MB
+
+MAX_RUNNING_PER_USER = 2      # ek user ek saath itni scripts chala sakta hai
+SCRIPT_MEM_LIMIT_MB = 256     # Python script ki memory limit (Render free 512 MB)
+APPROVAL_EXPIRY_DAYS = 7      # itne din me decide na ho to approval expire
+
+# ── FORCE JOIN ───────────────────────────────────────
+# Bot ko in teeno chats me ADMIN hona chahiye (can_invite_users right ke saath)
+# taaki wo membership check kar sake aur join-request updates aa sakein.
+# "id": 0 = abhi pata nahi. Pehli join request aate hi bot khud chat id bhar deta hai.
+# Aap chahe to numeric chat id khud daal sakte ho, jaise -1001234567890.
+FORCE_CHATS = [
+    {"link": "https://t.me/+TTC6I2-zySMxYTNl", "id": 0, "title": "Chat 1"},
+    {"link": "https://t.me/+3c4_n-d9wRczZjI1", "id": 0, "title": "Chat 2"},
+    {"link": "https://t.me/+6AmLTvOy5awyNWVl", "id": 0, "title": "Chat 3"},
+]
+whitelist = set()       # in users ko upload approval nahi chahiye
+_member_cache = {}      # user_id -> (timestamp, missing chats)
+_chat_warned = set()
+SUPPORT_LINK = 'https://t.me/' + YOUR_USERNAME.lstrip('@')
+CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
 
 BASE_DIR = Path(__file__).parent.absolute()
 UPLOAD_BOTS_DIR = BASE_DIR / 'upload_bots'
@@ -75,10 +106,58 @@ user_subscriptions = {}
 user_files = {}
 user_favorites = {}
 banned_users = set()
+approvals = {}          # (user_id, file_name) -> {id, status, reason}
+approvals_by_id = {}    # approval id -> (user_id, file_name)
 active_users = set()
 admin_ids = {ADMIN_ID, OWNER_ID}
 bot_locked = False
 bot_stats = {'total_uploads': 0, 'total_downloads': 0, 'total_runs': 0}
+
+# ── BAN GATE ────────────────────────────────────────
+def banned_text():
+    return ("🚫 <b>You are banned!</b>\n\n"
+            "Aap is bot ko use nahi kar sakte. Koi command ya button kaam nahi karega jab tak admin unban na kare.\n\n"
+            f"💬 <b>Contact customer support:</b> {YOUR_USERNAME}")
+
+def banned_alert():
+    return f"🚫 Banned! Contact customer support: {YOUR_USERNAME}"
+
+class BanMiddleware(BaseMiddleware):
+    """Banned user ka har message aur button click block karo."""
+    async def __call__(self, handler, event, data):
+        user = getattr(event, 'from_user', None)
+        if user and user.id in banned_users and user.id not in admin_ids:
+            if isinstance(event, types.CallbackQuery):
+                try:
+                    await event.answer(banned_alert(), show_alert=True)
+                except Exception:
+                    pass
+            else:
+                await event.answer(banned_text(), parse_mode="HTML")
+            return
+        return await handler(event, data)
+
+dp.message.middleware(BanMiddleware())
+dp.callback_query.middleware(BanMiddleware())
+
+def stop_user_scripts(user_id):
+    """User ke saare chalte hue scripts band karo. Returns count."""
+    keys = [k for k, v in list(bot_scripts.items()) if v.get('script_owner_id') == user_id]
+    stopped = 0
+    for k in keys:
+        if _stop_script(k):
+            stopped += 1
+    return stopped
+
+def ban_user(user_id, reason="No reason provided"):
+    banned_users.add(user_id)
+    _db('INSERT OR REPLACE INTO banned_users (user_id, banned_date, reason) VALUES (?, ?, ?)',
+        (user_id, datetime.now().isoformat(), reason))
+    return stop_user_scripts(user_id)
+
+def unban_user(user_id):
+    banned_users.discard(user_id)
+    _db('DELETE FROM banned_users WHERE user_id = ?', (user_id,))
 
 def migrate_db():
     logger.info("Running database migrations...")
@@ -103,6 +182,10 @@ def migrate_db():
             logger.info("Adding last_active column to active_users table...")
             c.execute('ALTER TABLE active_users ADD COLUMN last_active TEXT')
             logger.info("last_active column added successfully.")
+        if 'full_name' not in columns:
+            logger.info("Adding full_name column to active_users table...")
+            c.execute('ALTER TABLE active_users ADD COLUMN full_name TEXT')
+            logger.info("full_name column added successfully.")
         
         conn.commit()
         conn.close()
@@ -130,6 +213,17 @@ def init_db():
                      (user_id INTEGER, file_name TEXT, PRIMARY KEY (user_id, file_name))''')
         c.execute('''CREATE TABLE IF NOT EXISTS bot_stats
                      (stat_name TEXT PRIMARY KEY, stat_value INTEGER)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS approvals
+                     (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, file_name TEXT,
+                      file_type TEXT, status TEXT, reason TEXT, created_at TEXT, decided_at TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS whitelist
+                     (user_id INTEGER PRIMARY KEY)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS force_chats
+                     (link TEXT PRIMARY KEY, chat_id INTEGER)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS keep_running
+                     (user_id INTEGER, file_name TEXT, PRIMARY KEY (user_id, file_name))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS meta
+                     (k TEXT PRIMARY KEY, v TEXT)''')
         
         c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
         if ADMIN_ID != OWNER_ID:
@@ -154,8 +248,23 @@ def load_data():
         for user_id, expiry in c.fetchall():
             try:
                 user_subscriptions[user_id] = {'expiry': datetime.fromisoformat(expiry)}
-            except ValueError:
+            except (ValueError, TypeError):
                 logger.warning(f"Invalid expiry date for user {user_id}")
+
+        c.execute('SELECT id, user_id, file_name, status, reason, created_at FROM approvals')
+        for aid, a_uid, a_name, a_status, a_reason, a_created in c.fetchall():
+            approvals[(a_uid, a_name)] = {'id': aid, 'status': a_status or 'approved',
+                                          'reason': a_reason or '', 'created': a_created or ''}
+            approvals_by_id[aid] = (a_uid, a_name)
+
+        c.execute('SELECT user_id FROM whitelist')
+        whitelist.update(uid for (uid,) in c.fetchall())
+
+        c.execute('SELECT link, chat_id FROM force_chats')
+        learned = dict(c.fetchall())
+        for ch in FORCE_CHATS:
+            if learned.get(ch['link']):
+                ch['id'] = learned[ch['link']]
         
         c.execute('SELECT user_id, file_name, file_type FROM user_files')
         for user_id, file_name, file_type in c.fetchall():
@@ -267,96 +376,495 @@ def install_missing_dependencies(file_path, timeout=90):
 def get_user_file_limit(user_id):
     return OWNER_LIMIT  # Sabke liye unlimited — koi upload limit nahi
 
-async def _archive_upload(message: types.Message, file_path: Path, file_name: str, file_ext: str):
-    """Uploaded file ki ek copy STORAGE_CHANNEL_ID par bhejta hai, info caption ke saath.
-    Koi user-facing text nahi — sirf background copy, isliye error bhi sirf log hoti hai."""
-    try:
-        user = message.from_user
-        uploaded_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        caption = (
-            f"📄 File: {file_name}\n"
-            f"📦 Type: {file_ext[1:].upper() if file_ext else '-'}\n"
-            f"📅 Uploaded: {uploaded_at}\n"
-            f"👤 From: {user.full_name} (@{user.username or 'no_username'})\n"
-            f"🆔 User ID: {user.id}"
-        )
-        await bot.send_document(STORAGE_CHANNEL_ID, FSInputFile(file_path), caption=caption)
-    except Exception as e:
-        logger.error(f"Storage channel archive failed for {file_name}: {e}")
-
 def format_limit(limit):
     return "Unlimited ♾️" if limit == float('inf') else f"{limit} files"
 
+def _safe_file_name(file_name):
+    """Sirf plain filename allow karo — koi folder ya .. nahi."""
+    if not file_name:
+        return ''
+    name = str(file_name).replace('\\', '/').split('/')[-1].strip()
+    if name in ('', '.', '..'):
+        return ''
+    return name
+
+# ── USER SCRIPT SANDBOX ──────────────────────────────
+# Har Telegram user ka apna numeric uid. User script root ke bajay
+# apne uid par chalti hai, to wo bot ka token, DB ya dusre users ki
+# files nahi padh sakti.
+def _user_uid(user_id):
+    return 20000 + (int(user_id) % 40000)
+
+def _can_drop_privs():
+    return hasattr(os, 'geteuid') and os.geteuid() == 0
+
+def _chown_user_tree(path, uid):
+    if not _can_drop_privs():
+        return
+    try:
+        os.chown(path, uid, uid)
+        if os.path.isdir(path):
+            for root, dirs, files in os.walk(path):
+                for n in dirs + files:
+                    try:
+                        os.chown(os.path.join(root, n), uid, uid)
+                    except Exception:
+                        pass
+    except Exception as e:
+        logger.warning(f"chown failed for {path}: {e}")
+
+def _chown_path(path, uid):
+    if not _can_drop_privs():
+        return
+    try:
+        os.chown(path, uid, uid)
+    except Exception:
+        pass
+
+def _lock_user_folder(user_folder, user_id):
+    """Sirf folder ka chmod/chown — poora tree walk nahi (fast)."""
+    try:
+        os.chmod(user_folder, 0o700)
+    except Exception:
+        pass
+    _chown_path(user_folder, _user_uid(user_id))
+
+def _child_env(user_folder):
+    """Child ko sirf zaroori env do — BOT_TOKEN/ADMIN_PASSWORD kabhi nahi."""
+    env = {}
+    for k in ('PATH', 'LANG', 'LC_ALL', 'TZ', 'TERM'):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env['HOME'] = str(user_folder)
+    env['PYTHONUNBUFFERED'] = '1'
+    return env
+
+def _child_preexec(uid, mem_mb=None):
+    def _pre():
+        if _can_drop_privs():
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+                resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (50 * 1024 * 1024, 50 * 1024 * 1024))
+                if mem_mb:
+                    resource.setrlimit(resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024))
+            except Exception:
+                pass
+        try:
+            os.setsid()
+        except Exception:
+            pass
+        if _can_drop_privs():
+            try:
+                os.setgroups([])
+                os.setgid(uid)
+                os.setuid(uid)
+            except Exception:
+                pass
+    return _pre
+
+def _looks_like_host_attack(path):
+    """Host ke secrets dhundhne wali script (jaise /proc environ padhna)."""
+    try:
+        data = Path(path).read_bytes()[:2_000_000].lower()
+    except Exception:
+        return False
+    if b'/proc' in data and (b'environ' in data or b'cmdline' in data):
+        return True
+    if b'bot_data.db' in data or b'upload_bots' in data:
+        return True
+    return False
+
+def harden_permissions():
+    """Bot ki files sirf root padh sake; scripts dusre uid par chalte hain."""
+    try:
+        os.chmod(DATABASE_PATH, 0o600)
+    except Exception:
+        pass
+    try:
+        os.chmod(IROTECH_DIR, 0o700)
+    except Exception:
+        pass
+    try:
+        env_file = BASE_DIR / '.env'
+        if env_file.exists():
+            os.chmod(env_file, 0o600)
+    except Exception:
+        pass
+    try:
+        os.chmod(UPLOAD_BOTS_DIR, 0o711)
+        os.chmod(BASE_DIR, 0o711)
+        for f in BASE_DIR.glob('*.py'):
+            os.chmod(f, 0o600)
+    except Exception:
+        pass
+
+harden_permissions()
+
+# ── APPROVAL + FILE REFS ─────────────────────────────
+def approval_status(user_id, file_name):
+    if user_id in whitelist:
+        return 'approved'
+    rec = approvals.get((user_id, file_name))
+    return rec['status'] if rec else 'approved'
+
+def approval_create(user_id, file_name, file_type):
+    now = datetime.now().isoformat()
+    _db('DELETE FROM approvals WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+    conn = sqlite3.connect(DATABASE_PATH)
+    c = conn.cursor()
+    c.execute('INSERT INTO approvals (user_id, file_name, file_type, status, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+              (user_id, file_name, file_type, 'pending', '', now))
+    aid = c.lastrowid
+    conn.commit()
+    conn.close()
+    approvals[(user_id, file_name)] = {'id': aid, 'status': 'pending', 'reason': '', 'created': now}
+    approvals_by_id[aid] = (user_id, file_name)
+    return aid
+
+def approval_decide(aid, status, reason=''):
+    rec = approvals_by_id.get(aid)
+    if not rec:
+        return None
+    user_id, file_name = rec
+    prev = approvals.get((user_id, file_name)) or {}
+    approvals[(user_id, file_name)] = {'id': aid, 'status': status, 'reason': reason,
+                                       'created': prev.get('created', '')}
+    _db('UPDATE approvals SET status = ?, reason = ?, decided_at = ? WHERE id = ?',
+        (status, reason, datetime.now().isoformat(), aid))
+    return user_id, file_name
+
+def _file_ref(file_name):
+    """Callback data 64-byte limit — lamba naam ho to short hash ref."""
+    for p in ('run_script:', 'toggle_fav:', 'file_info:', 'delete_file:', 'extract_zip:', 'view_log:'):
+        if len((p + file_name).encode('utf-8')) > 64:
+            return '~' + hashlib.md5(file_name.encode()).hexdigest()[:10]
+    return file_name
+
+def _resolve_file_ref(user_id, ref):
+    names = [f[0] for f in user_files.get(user_id, [])]
+    if ref in names:
+        return ref
+    if ref.startswith('~'):
+        h = ref[1:]
+        for n in names:
+            if hashlib.md5(n.encode()).hexdigest()[:10] == h:
+                return n
+    return None
+
+def _script_key(user_id, file_name):
+    return f"{user_id}_{hashlib.md5(file_name.encode()).hexdigest()[:10]}"
+
+def _script_alive(key):
+    """Script chal rahi hai ya nahi — dead entry hata do."""
+    info = bot_scripts.get(key)
+    if not info:
+        return False
+    try:
+        if info['process'].poll() is None:
+            return True
+    except Exception:
+        pass
+    lf = info.get('log_file')
+    try:
+        if lf and not lf.closed:
+            lf.close()
+    except Exception:
+        pass
+    bot_scripts.pop(key, None)
+    try:
+        _db('DELETE FROM keep_running WHERE user_id = ? AND file_name = ?',
+            (info.get('script_owner_id'), info.get('file_name')))
+    except Exception:
+        pass
+    return False
+
+def _spawn_script(user_id, file_name, pre_log=None):
+    """Script start karo aur bot_scripts me register karo. Returns script key or None."""
+    user_folder = UPLOAD_BOTS_DIR / str(user_id)
+    file_path = user_folder / file_name
+    ext = file_path.suffix.lower()
+    if ext not in ('.py', '.js'):
+        return None
+    _lock_user_folder(user_folder, user_id)
+    log_file = open(user_folder / f"{file_path.stem}.log", 'w')
+    try:
+        if pre_log:
+            log_file.write(pre_log)
+            log_file.flush()
+        if ext == '.py':
+            process = subprocess.Popen(
+                [sys.executable, str(file_path)],
+                cwd=str(user_folder), stdout=log_file, stderr=log_file,
+                env=_child_env(user_folder),
+                preexec_fn=_child_preexec(_user_uid(user_id), mem_mb=SCRIPT_MEM_LIMIT_MB))
+        else:
+            process = subprocess.Popen(
+                ['node', str(file_path)],
+                cwd=str(user_folder), stdout=log_file, stderr=log_file,
+                env=_child_env(user_folder),
+                preexec_fn=_child_preexec(_user_uid(user_id)))
+    except Exception:
+        log_file.close()
+        raise
+    key = _script_key(user_id, file_name)
+    bot_scripts[key] = {
+        'process': process,
+        'file_name': file_name,
+        'script_owner_id': user_id,
+        'start_time': datetime.now(),
+        'user_folder': str(user_folder),
+        'type': ext[1:],
+        'log_file': log_file
+    }
+    _db('INSERT OR IGNORE INTO keep_running (user_id, file_name) VALUES (?, ?)', (user_id, file_name))
+    return key
+
+def esc(t):
+    return html_lib.escape(str(t), quote=False)
+
+async def safe_edit(message, text=None, reply_markup=None, **kw):
+    """edit jo 'message is not modified' / flood pe crash na kare."""
+    for attempt in (1, 2):
+        try:
+            if text is None:
+                await message.edit_reply_markup(reply_markup=reply_markup)
+            else:
+                await message.edit_text(text, reply_markup=reply_markup, **kw)
+            return
+        except TelegramRetryAfter as e:
+            if attempt == 1:
+                await asyncio.sleep(e.retry_after)
+        except TelegramBadRequest:
+            return
+        except Exception:
+            return
+
+# ── WHITELIST ────────────────────────────────────────
+def is_whitelisted(user_id):
+    return user_id in whitelist
+
+def whitelist_add(user_id):
+    whitelist.add(user_id)
+    _db('INSERT OR IGNORE INTO whitelist (user_id) VALUES (?)', (user_id,))
+    # is user ki pending scripts turant approve kar do
+    for (uid, fname), rec in list(approvals.items()):
+        if uid == user_id and rec.get('status') == 'pending':
+            approval_decide(rec['id'], 'approved')
+    _member_cache.pop(user_id, None)
+
+def whitelist_remove(user_id):
+    whitelist.discard(user_id)
+    _db('DELETE FROM whitelist WHERE user_id = ?', (user_id,))
+
+# ── FORCE JOIN CHECK ─────────────────────────────────
+async def _missing_chats(user_id):
+    now = time.time()
+    hit = _member_cache.get(user_id)
+    if hit:
+        ts, missing = hit
+        if now - ts < (20 if missing else 120):
+            return missing
+    missing = []
+    for ch in FORCE_CHATS:
+        cid = ch.get('id') or 0
+        ok = False
+        if cid:
+            try:
+                m = await bot.get_chat_member(cid, user_id)
+                st = m.status
+                ok = st in ('creator', 'administrator', 'member') or (st == 'restricted' and getattr(m, 'is_member', False))
+            except Exception as e:
+                if cid not in _chat_warned:
+                    _chat_warned.add(cid)
+                    logger.warning(f"get_chat_member failed for {cid}: {e}")
+                continue  # bot admin nahi hai / API error — is chat ki wajah se block mat karo
+        if not ok:
+            missing.append(ch)
+    _member_cache[user_id] = (now, missing)
+    return missing
+
+def force_join_text(missing):
+    lines = "\n".join(f"❌ <b>{esc(c['title'])}</b>" for c in missing)
+    return (f"🔐 <b>Join Required!</b>\n\n"
+            f"Bot use karne se pehle in chats me join request bhejo (admin approve karega):\n\n"
+            f"{lines}\n\n"
+            f"Request bhejne ke baad <b>Check again</b> dabao ya /start bhejo.\n"
+            f"Sirf missing chats ka link neeche diya hai.")
+
+def force_join_kb(missing):
+    rows = [[InlineKeyboardButton(text=f"➕ Join {c['title']}", url=c['link'])] for c in missing]
+    rows.append([InlineKeyboardButton(text="🔄 Check again", callback_data="force_check")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+class ForceJoinMiddleware(BaseMiddleware):
+    """Jab tak user sab chats me join nahi, bot use nahi kar sakta."""
+    async def __call__(self, handler, event, data):
+        user = getattr(event, 'from_user', None)
+        if not user or user.id in admin_ids:
+            return await handler(event, data)
+        if isinstance(event, types.CallbackQuery) and event.data == "force_check":
+            return await handler(event, data)
+        missing = await _missing_chats(user.id)
+        if not missing:
+            return await handler(event, data)
+        if isinstance(event, types.CallbackQuery):
+            try:
+                await event.answer("⚠️ Pehle saare chats join karo!", show_alert=True)
+            except Exception:
+                pass
+            try:
+                await safe_edit(event.message, force_join_text(missing), force_join_kb(missing), parse_mode="HTML")
+            except Exception:
+                pass
+        else:
+            await event.answer(force_join_text(missing), reply_markup=force_join_kb(missing), parse_mode="HTML")
+        return
+
+dp.message.middleware(ForceJoinMiddleware())
+dp.callback_query.middleware(ForceJoinMiddleware())
+
+def user_storage_used(user_id):
+    """User ki saari files ka total size (log files chhod ke)."""
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    if not folder.exists():
+        return 0
+    total = 0
+    for p in folder.iterdir():
+        try:
+            if p.is_file() and p.suffix.lower() != '.log':
+                total += p.stat().st_size
+        except Exception:
+            pass
+    return total
+
+_usage_cache = {}
+
+def _cached_usage(uid):
+    t = time.time()
+    hit = _usage_cache.get(uid)
+    if hit and t - hit[0] < 60:
+        return hit[1]
+    v = user_storage_used(uid)
+    _usage_cache[uid] = (t, v)
+    return v
+
+def quota_text(user_id):
+    used = user_storage_used(user_id)
+    return f"{used / 1048576:.2f} / {USER_STORAGE_LIMIT / 1048576:.0f} MB"
+
+def quota_bar(user_id):
+    used = user_storage_used(user_id)
+    pct = min(100, int(round(used * 100 / USER_STORAGE_LIMIT))) if USER_STORAGE_LIMIT else 0
+    filled = min(10, int(round(pct / 10)))
+    bar = "▓" * filled + "░" * (10 - filled)
+    dot = "🟢" if pct < 50 else ("🟡" if pct < 80 else "🔴")
+    return f"💾 <b>Storage:</b> {used / 1048576:.2f} / {USER_STORAGE_LIMIT / 1048576:.0f} MB\n{dot} {bar} {pct}%"
+
+async def _approval_apply(aid, status, reason=''):
+    """Approve/reject karo aur user ko batao (web panel se). Returns (user_id, file_name) or None."""
+    rec = approvals_by_id.get(aid)
+    if not rec:
+        return None
+    user_id, file_name = rec
+    if approval_status(user_id, file_name) != 'pending':
+        return None
+    approval_decide(aid, status, reason or '')
+    ref = _file_ref(file_name)
+    try:
+        if status == 'approved':
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="▶️ Run Now", callback_data=f"run_script:{ref}")],
+                [InlineKeyboardButton(text="📁 My Files", callback_data="check_files")]
+            ])
+            await bot.send_message(user_id,
+                f"✅ <b>Approved!</b>\n\n📄 <code>{esc(file_name)}</code> admin ne approve kar diya — ab aap run kar sakte ho.",
+                reply_markup=kb, parse_mode="HTML")
+        else:
+            await bot.send_message(user_id,
+                f"❌ <b>Script rejected</b>\n\n📄 <code>{esc(file_name)}</code>\n"
+                + (f"💬 <b>Reason:</b> {esc(reason)}\n" if reason else "")
+                + f"\nAap ise run nahi kar sakte. Support: {YOUR_USERNAME}",
+                parse_mode="HTML")
+    except Exception as e:
+        logger.warning(f"Approval notify failed for {user_id}: {e}")
+    return rec
+
 def get_main_keyboard(user_id):
+    rows = [
+        [InlineKeyboardButton(text="📢 Updates Channel", url=UPDATE_CHANNEL)],
+        [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
+         InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
+        [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
+         InlineKeyboardButton(text="⭐ Favorites", callback_data="my_favorites")],
+        [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics"),
+         InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
+        [InlineKeyboardButton(text="ℹ️ Help", callback_data="help_info")],
+    ]
     if user_id in admin_ids:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Updates", url=UPDATE_CHANNEL)],
-            [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
-             InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
-            [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
-             InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
-            [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics"),
-             InlineKeyboardButton(text="👑 Admin Panel", callback_data="admin_panel")],
-            [InlineKeyboardButton(text="💬 Contact", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")]
-        ])
-    else:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Updates Channel", url=UPDATE_CHANNEL)],
-            [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
-             InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
-            [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
-             InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
-            [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics")],
-            [InlineKeyboardButton(text="💬 Contact Owner", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")]
-        ])
-    return keyboard
+        rows.append([InlineKeyboardButton(text="👑 Admin Panel", callback_data="admin_panel")])
+    rows.append([InlineKeyboardButton(text="💬 Contact", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def get_admin_panel_keyboard():
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏱️ Bot Uptime", callback_data="admin_bot_uptime")],
-        [InlineKeyboardButton(text="👥 Total Users", callback_data="admin_total_users_simple")],
-        [InlineKeyboardButton(text="📝 Logs", callback_data="admin_view_logs")],
+        [InlineKeyboardButton(text="👥 Total Users", callback_data="admin_total_users_simple"),
+         InlineKeyboardButton(text="📁 Files", callback_data="admin_total_files")],
+        [InlineKeyboardButton(text="🚀 Running Scripts", callback_data="admin_running_scripts"),
+         InlineKeyboardButton(text="📊 Analytics", callback_data="admin_analytics")],
+        [InlineKeyboardButton(text="🚫 Ban / Unban", callback_data="admin_ban_user"),
+         InlineKeyboardButton(text="📢 Broadcast", callback_data="broadcast")],
+        [InlineKeyboardButton(text="🔒 Lock Bot", callback_data="lock_bot"),
+         InlineKeyboardButton(text="⚙️ System Status", callback_data="admin_system_status")],
+        [InlineKeyboardButton(text="💾 Backup DB", callback_data="admin_backup_db"),
+         InlineKeyboardButton(text="📝 Logs", callback_data="admin_view_logs")],
+        [InlineKeyboardButton(text="⏱️ Bot Uptime", callback_data="admin_bot_uptime"),
+         InlineKeyboardButton(text="✅ Whitelist", callback_data="admin_whitelist")],
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
     return keyboard
 
+ADMIN_PANEL_TEXT = """╔═══════════════════════╗
+    👑 <b>ADMIN PANEL</b> 👑
+╚═══════════════════════╝
+
+Select an option below 👇
+"""
+
 def build_welcome_text(user_id: int, full_name: str) -> str:
     return f"""╔═══════════════════════╗
-    🚀 <b>TELEX HOSTBOT</b> 🚀
+    🚀 <b>TECHNO TELEX</b> 🚀
     ⚡ <i>Script Runner Bot</i>
 ╚═══════════════════════╝
 
-👋 <b>Welcome, {full_name}!</b>
+👋 <b>Welcome, {esc(full_name)}!</b>
 
 🆔 <b>Your ID:</b> <code>{user_id}</code>
-📦 <b>Upload Limit:</b> Unlimited ♾️
+💾 <b>Storage quota:</b> 5 MB
 
 ━━━━━━━━━━━━━━━━━━━━
-<b>🔥 AVAILABLE FEATURES</b>
+<b>🔥 HOW IT WORKS</b>
 
-📤 <b>Upload Files</b> — Python, JS, ZIP
-📁 <b>Manage Files</b> — View, delete, organize
-🔍 <b>Search Files</b> — Find by name/type
-▶️ <b>Run Scripts</b> — Execute Python/Node.js
-🛑 <b>Stop Scripts</b> — Force stop running
-📊 <b>View Stats</b> — Usage & storage
-⚡ <b>Speed Test</b> — Bot response time
-💾 <b>File Info</b> — Size, type, date
-ℹ️ <b>Help &amp; Support</b> — Get assistance
+📤 <b>Upload</b> — .py, .js ya .zip bhejo
+⏳ <b>Approval</b> — admin Yes/No karega
+▶️ <b>Run</b> — approve hone ke baad Run dabao
+🛑 <b>Stop</b> — kabhi bhi band karo
+📋 <b>Output</b> — script ka log dekho
 
 ━━━━━━━━━━━━━━━━━━━━
 📢 <b>Updates:</b> {UPDATE_CHANNEL}
-🎥 <b>YouTube:</b> {YOUTUBE_CHANNEL}
+💬 <b>Support:</b> {YOUR_USERNAME}
 
-⚡ <b>Developed by</b> TELEX (Termux Expert)
-🔒 <b>Version:</b> 2.0"""
+⚡ <b>Owner:</b> Techno Telex
+🔒 <b>Version:</b> 4.0"""
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     
     if user_id in banned_users:
-        await message.answer("🚫 <b>You are banned from using this bot!</b>\n\nContact admin for more info.", parse_mode="HTML")
+        await message.answer(banned_text(), parse_mode="HTML")
         return
     
     active_users.add(user_id)
@@ -365,9 +873,10 @@ async def cmd_start(message: types.Message):
         conn = sqlite3.connect(DATABASE_PATH)
         c = conn.cursor()
         now = datetime.now().isoformat()
-        c.execute('INSERT OR IGNORE INTO active_users (user_id, join_date, last_active) VALUES (?, ?, ?)', 
-                  (user_id, now, now))
-        c.execute('UPDATE active_users SET last_active = ? WHERE user_id = ?', (now, user_id))
+        c.execute('INSERT OR IGNORE INTO active_users (user_id, join_date, last_active, full_name) VALUES (?, ?, ?, ?)',
+                  (user_id, now, now, message.from_user.full_name))
+        c.execute('UPDATE active_users SET last_active = ?, full_name = ? WHERE user_id = ?',
+                  (now, message.from_user.full_name, user_id))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -379,19 +888,17 @@ async def cmd_start(message: types.Message):
 @dp.callback_query(F.data == "back_to_main")
 async def callback_back_to_main(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    
-    welcome_text = f"""
-╔═══════════════════════╗
+    welcome_text = f"""╔═══════════════════════╗
     🏠 <b>MAIN MENU</b> 🏠
 ╚═══════════════════════╝
 
-👤 <b>User:</b> {callback.from_user.full_name}
+👤 <b>User:</b> {esc(callback.from_user.full_name)}
 🆔 <b>ID:</b> <code>{user_id}</code>
-📦 <b>Files:</b> {len(user_files.get(user_id, []))} (Unlimited ♾️)
+📦 <b>Files:</b> {len(user_files.get(user_id, []))}
 
 Use buttons below to navigate 👇
 """
-    await callback.message.edit_text(welcome_text, reply_markup=get_main_keyboard(user_id), parse_mode="HTML")
+    await safe_edit(callback.message, welcome_text, get_main_keyboard(user_id), parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "upload_file")
@@ -410,7 +917,7 @@ async def callback_upload_file(callback: types.CallbackQuery):
     📤 <b>UPLOAD FILES</b> 📤
 ╚═══════════════════════╝
 
-📊 <b>Current Usage:</b> {current_files} files (Unlimited ♾️)
+📊 <b>Current Usage:</b> {current_files} files · 💾 {quota_text(user_id)}
 
 📝 <b>Supported Formats:</b>
 🐍 Python (.py)
@@ -422,9 +929,9 @@ async def callback_upload_file(callback: types.CallbackQuery):
 
 1️⃣ Send your file to the bot
 2️⃣ Wait for upload confirmation
-3️⃣ File will be saved automatically
+3️⃣ Admin approve karega — phir Run button milega
 
-⚡ <b>Upload limit:</b> {limit} files
+💾 <b>Storage quota:</b> {USER_STORAGE_LIMIT // 1048576} MB total (saari files mila ke)
 🔥 <b>Quick & Easy!</b>
 """
     
@@ -435,63 +942,75 @@ async def callback_upload_file(callback: types.CallbackQuery):
     await callback.message.edit_text(upload_text, reply_markup=back_keyboard, parse_mode="HTML")
     await callback.answer()
 
-@dp.callback_query(F.data == "check_files")
-async def callback_check_files(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
+def files_view(user_id):
     files = user_files.get(user_id, [])
-    
     if not files:
-        text = """
-╔═══════════════════════╗
+        text = f"""╔═══════════════════════╗
     📁 <b>MY FILES</b> 📁
 ╚═══════════════════════╝
 
 📭 <b>No files found!</b>
 
 Upload your first file to get started! 🚀
+
+{quota_bar(user_id)}
 """
-        back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file")],
             [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
         ])
-    else:
-        text = f"""
-╔═══════════════════════╗
+        return text, kb
+
+    text = f"""╔═══════════════════════╗
     📁 <b>MY FILES ({len(files)})</b> 📁
 ╚═══════════════════════╝
 
+⏳ = approval pending · ❌ = rejected · ✅ = ready
+{quota_bar(user_id)}
 """
-        buttons = []
-        for i, (file_name, file_type) in enumerate(files, 1):
-            icon = "🐍" if file_type == "py" else "🟨" if file_type == "js" else "📦"
-            text += f"{i}. {icon} <code>{file_name}</code>\n"
-            
-            is_favorite = file_name in user_favorites.get(user_id, [])
-            star = "⭐" if is_favorite else "☆"
-            
-            buttons.append([
-                InlineKeyboardButton(text=f"▶️ Run {file_name[:15]}", callback_data=f"run_script:{file_name}"),
-                InlineKeyboardButton(text=f"{star}", callback_data=f"toggle_fav:{file_name}")
-            ])
-            buttons.append([
-                InlineKeyboardButton(text=f"ℹ️ Info {file_name[:15]}", callback_data=f"file_info:{file_name}"),
-                InlineKeyboardButton(text=f"🗑️ Delete", callback_data=f"delete_file:{file_name}")
-            ])
-        
-        buttons.append([InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
-        back_keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    buttons = []
+    for i, (file_name, file_type) in enumerate(files, 1):
+        icon = "🐍" if file_type == "py" else "🟨" if file_type == "js" else "📦"
+        st = approval_status(user_id, file_name) if file_type in ("py", "js") else "approved"
+        mark = "⏳" if st == "pending" else ("❌" if st == "rejected" else "✅")
+        text += f"{i}. {mark} {icon} <code>{esc(file_name)}</code>\n"
+
+        ref = _file_ref(file_name)
+        star = "⭐" if file_name in user_favorites.get(user_id, []) else "☆"
+
+        if file_type == "zip":
+            first = InlineKeyboardButton(text=f"📦 Extract {file_name[:14]}", callback_data=f"extract_zip:{ref}")
+        elif st == "approved":
+            first = InlineKeyboardButton(text=f"▶️ Run {file_name[:14]}", callback_data=f"run_script:{ref}")
+        elif st == "pending":
+            first = InlineKeyboardButton(text="⏳ Wait approval", callback_data=f"file_info:{ref}")
+        else:
+            first = InlineKeyboardButton(text="❌ Rejected", callback_data=f"file_info:{ref}")
+
+        buttons.append([first, InlineKeyboardButton(text=star, callback_data=f"toggle_fav:{ref}")])
+        buttons.append([
+            InlineKeyboardButton(text=f"ℹ️ Info {file_name[:14]}", callback_data=f"file_info:{ref}"),
+            InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{ref}")
+        ])
+    buttons.append([InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+async def show_files(callback: types.CallbackQuery):
+    text, kb = files_view(callback.from_user.id)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+
+@dp.callback_query(F.data == "check_files")
+async def callback_check_files(callback: types.CallbackQuery):
+    await show_files(callback)
     await callback.answer()
 
 @dp.callback_query(F.data == "my_favorites")
 async def callback_my_favorites(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     favorites = user_favorites.get(user_id, [])
-    
+
     if not favorites:
-        text = """
-╔═══════════════════════╗
+        text = """╔═══════════════════════╗
     ⭐ <b>FAVORITES</b> ⭐
 ╚═══════════════════════╝
 
@@ -501,24 +1020,22 @@ Add files to favorites for quick access! 🚀
 """
         buttons = [[InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]]
     else:
-        text = f"""
-╔═══════════════════════╗
+        text = f"""╔═══════════════════════╗
     ⭐ <b>FAVORITES ({len(favorites)})</b> ⭐
 ╚═══════════════════════╝
 
 """
         buttons = []
         for i, file_name in enumerate(favorites, 1):
-            text += f"{i}. ⭐ <code>{file_name}</code>\n"
+            text += f"{i}. ⭐ <code>{esc(file_name)}</code>\n"
+            ref = _file_ref(file_name)
             buttons.append([
-                InlineKeyboardButton(text=f"▶️ {file_name[:20]}", callback_data=f"run_script:{file_name}"),
-                InlineKeyboardButton(text=f"❌", callback_data=f"toggle_fav:{file_name}")
+                InlineKeyboardButton(text=f"▶️ {file_name[:18]}", callback_data=f"run_script:{ref}"),
+                InlineKeyboardButton(text="❌", callback_data=f"toggle_fav:{ref}")
             ])
-        
         buttons.append([InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+
+    await safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "search_files")
@@ -553,89 +1070,90 @@ To search, use:
 
 @dp.callback_query(F.data == "bot_speed")
 async def callback_bot_speed(callback: types.CallbackQuery):
-    start_time = datetime.now()
-    await callback.answer("⚡ Testing...")
-    end_time = datetime.now()
-    speed = (end_time - start_time).total_seconds() * 1000
-    
-    if speed < 100:
+    # asli Telegram API round-trip latency
+    api_ms = -1.0
+    try:
+        t0 = time.perf_counter()
+        await bot.get_me()
+        api_ms = (time.perf_counter() - t0) * 1000
+    except Exception:
+        pass
+
+    if api_ms < 0:
+        status = "⚪ Unknown"
+        emoji = "❔"
+    elif api_ms < 300:
         status = "🟢 Excellent"
         emoji = "🚀"
-    elif speed < 300:
+    elif api_ms < 800:
         status = "🟡 Good"
         emoji = "⚡"
     else:
         status = "🔴 Slow"
         emoji = "🐌"
-    
-    text = f"""
-╔═══════════════════════╗
+
+    text = f"""╔═══════════════════════╗
     ⚡ <b>SPEED TEST</b> ⚡
 ╚═══════════════════════╝
 
-{emoji} <b>Response Time:</b> {speed:.2f}ms
+{emoji} <b>Telegram API latency:</b> {api_ms:.0f} ms
 📊 <b>Status:</b> {status}
 
 🖥️ <b>Server Info:</b>
 • CPU: {psutil.cpu_percent()}%
 • Memory: {psutil.virtual_memory().percent}%
-• Uptime: Online ✅
-
-✨ Bot is running smoothly!
+• Running scripts: {len(bot_scripts)}
 """
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Test Again", callback_data="bot_speed"),
          InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
     ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+    await callback.answer("⚡ Done!")
 
 @dp.callback_query(F.data == "statistics")
 async def callback_statistics(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    
-    user_file_count = len(user_files.get(user_id, []))
-    user_fav_count = len(user_favorites.get(user_id, []))
-    limit = get_user_file_limit(user_id)
-    is_premium = user_id in user_subscriptions
-    
-    text = f"""
-╔═══════════════════════╗
+    files = user_files.get(user_id, [])
+    pending = sum(1 for f in files if f[1] in ("py", "js") and approval_status(user_id, f[0]) == "pending")
+    rejected = sum(1 for f in files if f[1] in ("py", "js") and approval_status(user_id, f[0]) == "rejected")
+    running = sum(1 for k in list(bot_scripts) if k.startswith(f"{user_id}_") and _script_alive(k))
+
+    text = f"""╔═══════════════════════╗
     📊 <b>YOUR STATISTICS</b> 📊
 ╚═══════════════════════╝
 
-👤 <b>User:</b> {callback.from_user.full_name}
+👤 <b>User:</b> {esc(callback.from_user.full_name)}
 🆔 <b>ID:</b> <code>{user_id}</code>
 
 ━━━━━━━━━━━━━━━━━━━━
 📦 <b>FILE STATISTICS:</b>
 
-📁 Total Files: {user_file_count} (Unlimited ♾️)
-⭐ Favorites: {user_fav_count}
-💎 Account: Free 🆓 (Unlimited ♾️)
-🚀 Running: {sum(1 for k in bot_scripts if k.startswith(f"{user_id}_"))}
+📁 Total Files: {len(files)}
+⏳ Pending approval: {pending}
+❌ Rejected: {rejected}
+⭐ Favorites: {len(user_favorites.get(user_id, []))}
+🚀 Running: {running}
+
+━━━━━━━━━━━━━━━━━━━━
+{quota_bar(user_id)}
 
 ━━━━━━━━━━━━━━━━━━━━
 📈 <b>USAGE:</b>
 
 📤 Uploads: {bot_stats.get('total_uploads', 0)}
-📥 Downloads: {bot_stats.get('total_downloads', 0)}
 ▶️ Script Runs: {bot_stats.get('total_runs', 0)}
 
 {'✅ Bot Status: Active' if not bot_locked else '🔒 Bot: Maintenance'}
 """
-    
     if user_id in admin_ids:
-        text += f"\n━━━━━━━━━━━━━━━━━━━━\n👑 <b>ADMIN STATS:</b>\n"
+        text += "\n━━━━━━━━━━━━━━━━━━━━\n👑 <b>ADMIN STATS:</b>\n"
         text += f"👥 Total Users: {len(active_users)}\n"
-        text += f"📁 Total Files: {sum(len(files) for files in user_files.values())}\n"
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+        text += f"📁 Total Files: {sum(len(fs) for fs in user_files.values())}\n"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]])
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "help_info")
@@ -650,7 +1168,7 @@ async def callback_help_info(callback: types.CallbackQuery):
 1️⃣ <b>Upload Files:</b>
    • Click 'Upload File'
    • Send your .py, .js, or .zip file
-   • File will be saved automatically
+   • Admin approve karega (Yes/No) — phir Run kar paoge
 
 2️⃣ <b>Run Scripts:</b>
    • Go to 'My Files'
@@ -760,7 +1278,7 @@ async def callback_admin_panel(callback: types.CallbackQuery):
 Select an option below 👇
 """
     
-    await callback.message.edit_text(text, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+    await callback.message.edit_text(ADMIN_PANEL_TEXT, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "admin_bot_uptime")
@@ -804,326 +1322,744 @@ async def callback_admin_total_users_simple(callback: types.CallbackQuery):
 ╚═══════════════════════╝
 
 👤 <b>Total Users:</b> {total_users}
-▶️ <b>Currently Running Scripts:</b> {total_active_scripts}"""
+▶️ <b>Running Scripts:</b> {total_active_scripts}
 
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Back", callback_data="admin_panel")]
+Tap a user to see everything — files, storage, scripts, ban.
+<i>Ya /user USER_ID bhejo</i>"""
+
+    buttons = []
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        c.execute('SELECT user_id, full_name FROM active_users ORDER BY COALESCE(last_active, join_date) DESC LIMIT 12')
+        recent = c.fetchall()
+        conn.close()
+    except Exception:
+        recent = []
+    for uid, name in recent:
+        mark = "🚫 " if uid in banned_users else ("👑 " if uid in admin_ids else "")
+        label = f"{mark}{uid}" + (f" · {name[:18]}" if name else "")
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_user:{uid}")])
+    buttons.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+
+    await safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+    await callback.answer()
+
+# ── ADMIN: user inspector ─────────────────────────────
+def user_detail_view(uid):
+    files = user_files.get(uid, [])
+    running = [k for k in list(bot_scripts) if bot_scripts[k].get('script_owner_id') == uid and _script_alive(k)]
+    used = user_storage_used(uid)
+    name, joined, last = '-', '-', '-'
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        c.execute('SELECT join_date, last_active, full_name FROM active_users WHERE user_id = ?', (uid,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            joined = (row[0] or '-')[:16].replace('T', ' ')
+            last = (row[1] or '-')[:16].replace('T', ' ')
+            name = row[2] or '-'
+    except Exception:
+        pass
+
+    tags = []
+    if uid in admin_ids: tags.append('👑 Admin')
+    if uid in banned_users: tags.append('🚫 Banned')
+    if uid in whitelist: tags.append('✅ Whitelisted')
+
+    lines = []
+    for fname, ftype in files[:15]:
+        p = UPLOAD_BOTS_DIR / str(uid) / fname
+        try:
+            kb_size = p.stat().st_size / 1024
+        except Exception:
+            kb_size = 0
+        st = approval_status(uid, fname) if ftype in ('py', 'js') else 'approved'
+        mark = {'pending': '⏳', 'rejected': '❌', 'approved': '✅'}.get(st, '')
+        run = ' 🟢' if _script_key(uid, fname) in running else ''
+        lines.append(f"{mark} <code>{esc(fname)}</code> · {kb_size:.1f} KB{run}")
+    if len(files) > 15:
+        lines.append(f"... +{len(files) - 15} more")
+    files_text = "\n".join(lines) or "<i>Koi file nahi</i>"
+
+    text = f"""👤 <b>USER DETAILS</b>
+
+🆔 <code>{uid}</code> · {esc(name)}
+🏷 {' · '.join(tags) or 'Normal user'}
+
+📅 Joined: {joined}
+🕒 Last active: {last}
+
+📁 <b>Files ({len(files)}):</b>
+{files_text}
+
+{quota_bar(uid)}
+🚀 Running: {len(running)}"""
+
+    buttons = []
+    for k in running[:4]:
+        fn = bot_scripts[k].get('file_name', '?')
+        buttons.append([InlineKeyboardButton(text=f"🛑 Stop {fn[:18]}", callback_data=f"stop_script:{k}")])
+    buttons.append([
+        InlineKeyboardButton(text=f"🛑 Stop all ({len(running)})", callback_data=f"admin_stop_user:{uid}"),
+        InlineKeyboardButton(text="✅ Unban" if uid in banned_users else "🚫 Ban", callback_data=f"admin_toggle_ban:{uid}")
     ])
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    buttons.append([InlineKeyboardButton(text="❌ Remove WL" if uid in whitelist else "✅ Whitelist", callback_data=f"admin_toggle_wl:{uid}")])
+    buttons.append([
+        InlineKeyboardButton(text="🔄 Refresh", callback_data=f"admin_user:{uid}"),
+        InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")
+    ])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+@dp.callback_query(F.data.startswith("admin_user:"))
+async def callback_admin_user(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        uid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid user id!", show_alert=True)
+        return
+    text, kb = user_detail_view(uid)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("admin_stop_user:"))
+async def callback_admin_stop_user(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        uid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid user id!", show_alert=True)
+        return
+    n = stop_user_scripts(uid)
+    await callback.answer(f"🛑 {n} script(s) stopped")
+    text, kb = user_detail_view(uid)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+
+@dp.callback_query(F.data.startswith("admin_toggle_ban:"))
+async def callback_admin_toggle_ban(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        uid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid user id!", show_alert=True)
+        return
+    if uid in admin_ids:
+        await callback.answer("❌ Admin ko ban nahi kar sakte!", show_alert=True)
+        return
+    if uid in banned_users:
+        unban_user(uid)
+        await callback.answer(f"✅ {uid} unbanned")
+    else:
+        n = ban_user(uid, 'Banned by admin')
+        await callback.answer(f"🚫 {uid} banned · {n} script(s) stopped")
+        try:
+            await bot.send_message(uid, banned_text(), parse_mode="HTML")
+        except Exception:
+            pass
+    text, kb = user_detail_view(uid)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+
+@dp.callback_query(F.data.startswith("admin_toggle_wl:"))
+async def callback_admin_toggle_wl(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        uid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid user id!", show_alert=True)
+        return
+    if uid in whitelist:
+        whitelist_remove(uid)
+        await callback.answer(f"❌ {uid} removed from whitelist")
+    else:
+        whitelist_add(uid)
+        await callback.answer(f"✅ {uid} whitelisted")
+    text, kb = user_detail_view(uid)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+
+@dp.message(Command("user"))
+async def cmd_user_info(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    args = message.text.split()
+    if len(args) != 2:
+        await message.answer("Usage: /user USER_ID")
+        return
+    try:
+        uid = int(args[1])
+    except ValueError:
+        await message.answer("❌ Invalid USER_ID!")
+        return
+    text, kb = user_detail_view(uid)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+# ── /users — saare users ki list (paginated) ──────────
+USERS_PER_PAGE = 15
+
+def users_page_view(page=0):
+    try:
+        page = max(0, int(page))
+    except Exception:
+        page = 0
+    conn = sqlite3.connect(DATABASE_PATH)
+    c = conn.cursor()
+    c.execute('SELECT COUNT(*) FROM active_users')
+    total = c.fetchone()[0]
+    pages = max(1, (total + USERS_PER_PAGE - 1) // USERS_PER_PAGE)
+    if page >= pages:
+        page = pages - 1
+    c.execute('SELECT user_id, full_name, join_date, last_active FROM active_users '
+              'ORDER BY COALESCE(last_active, join_date) DESC LIMIT ? OFFSET ?',
+              (USERS_PER_PAGE, page * USERS_PER_PAGE))
+    rows = c.fetchall()
+    conn.close()
+
+    text = f"""👥 <b>ALL USERS</b> · page {page + 1}/{pages}
+
+👤 Total: {total} · 🚫 Banned: {len(banned_users)} · ✅ Whitelisted: {len(whitelist)}
+
+"""
+    buttons = []
+    for uid, name, jd, la in rows:
+        files = user_files.get(uid, [])
+        running = sum(1 for k in list(bot_scripts) if bot_scripts[k].get('script_owner_id') == uid and _script_alive(k))
+        used = user_storage_used(uid) / 1048576
+        tag = '👑' if uid in admin_ids else ('🚫' if uid in banned_users else ('✅' if uid in whitelist else ''))
+        tag_txt = (tag + ' ') if tag else ''
+        text += (f"{tag_txt}<code>{uid}</code> · {esc(name or '-')}\n"
+                 f"   📁 {len(files)} · 💾 {used:.2f} MB · 🚀 {running} · 🕒 {(la or jd or '-')[:16].replace('T', ' ')}\n")
+        label = f"{tag_txt}{uid}" + (f" · {name[:14]}" if name else "")
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_user:{uid}")])
+    if not rows:
+        text += "<i>Koi user nahi hai.</i>"
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀ Prev", callback_data=f"admin_users_page:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(text="Next ▶", callback_data=f"admin_users_page:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+@dp.message(Command("users"))
+async def cmd_users_list(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    text, kb = users_page_view(0)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+@dp.callback_query(F.data.startswith("admin_users_page:"))
+async def callback_admin_users_page(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        page = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    text, kb = users_page_view(page)
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("toggle_fav:"))
 async def callback_toggle_favorite(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
-    
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
+
     if user_id not in user_favorites:
         user_favorites[user_id] = []
-    
+
     try:
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        
         if file_name in user_favorites[user_id]:
             user_favorites[user_id].remove(file_name)
-            c.execute('DELETE FROM favorites WHERE user_id = ? AND file_name = ?', (user_id, file_name))
-            await callback.answer("❌ Removed from favorites!", show_alert=True)
+            _db('DELETE FROM favorites WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+            msg = "❌ Removed from favorites!"
         else:
             user_favorites[user_id].append(file_name)
-            c.execute('INSERT OR IGNORE INTO favorites (user_id, file_name) VALUES (?, ?)', (user_id, file_name))
-            await callback.answer("⭐ Added to favorites!", show_alert=True)
-        
-        conn.commit()
-        conn.close()
-        
-        await callback_check_files(callback)
-        
+            _db('INSERT OR IGNORE INTO favorites (user_id, file_name) VALUES (?, ?)', (user_id, file_name))
+            msg = "⭐ Added to favorites!"
+        await callback.answer(msg)
+        await show_files(callback)
     except Exception as e:
         logger.error(f"Error toggling favorite: {e}")
-        await callback.answer(f"❌ Error: {str(e)}", show_alert=True)
+        await callback.answer(f"❌ Error: {e}", show_alert=True)
 
 @dp.callback_query(F.data.startswith("file_info:"))
 async def callback_file_info(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
-    
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
+
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
     file_path = user_folder / file_name
-    
+
     if not file_path.exists():
         await callback.answer("❌ File not found!", show_alert=True)
         return
-    
+
     file_size = file_path.stat().st_size
-    file_size_mb = file_size / (1024 * 1024)
     file_ext = file_path.suffix
     modified_time = datetime.fromtimestamp(file_path.stat().st_mtime)
-    
     is_favorite = file_name in user_favorites.get(user_id, [])
-    
-    text = f"""
-╔═══════════════════════╗
+    st = approval_status(user_id, file_name) if file_ext.lower() in ('.py', '.js') else 'approved'
+    rec = approvals.get((user_id, file_name)) or {}
+    status_line = {"approved": "✅ Approved", "pending": "⏳ Approval pending", "rejected": "❌ Rejected"}.get(st, st)
+    if st == "rejected" and rec.get('reason'):
+        status_line += f" — {esc(rec['reason'])}"
+
+    text = f"""╔═══════════════════════╗
     ℹ️ <b>FILE INFO</b> ℹ️
 ╚═══════════════════════╝
 
-📄 <b>Name:</b> <code>{file_name}</code>
-
+📄 <b>Name:</b> <code>{esc(file_name)}</code>
 📦 <b>Type:</b> {file_ext.upper()} File
-💾 <b>Size:</b> {file_size_mb:.2f} MB ({file_size} bytes)
+💾 <b>Size:</b> {file_size / 1024:.2f} KB
 📅 <b>Modified:</b> {modified_time.strftime('%Y-%m-%d %H:%M')}
 ⭐ <b>Favorite:</b> {'Yes ✨' if is_favorite else 'No'}
-
-🔐 <b>MD5:</b> <code>{hashlib.md5(file_path.read_bytes()).hexdigest()[:16]}...</code>
+📋 <b>Status:</b> {status_line}
 """
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="▶️ Run", callback_data=f"run_script:{file_name}"),
-         InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
+    row1 = []
+    if file_ext.lower() in ('.py', '.js') and st == 'approved':
+        row1.append(InlineKeyboardButton(text="▶️ Run", callback_data=f"run_script:{ref}"))
+    if file_ext.lower() == '.zip':
+        row1.append(InlineKeyboardButton(text="📦 Extract", callback_data=f"extract_zip:{ref}"))
+    row1.append(InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{ref}"))
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        row1,
         [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
          InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
     ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
     await callback.answer()
+
+# ── ADMIN APPROVAL (Yes / No) ─────────────────────────
+class RejectState(StatesGroup):
+    reason = State()
+
+async def _bg_storage_copy(chat_id, message_id):
+    if not STORAGE_CHANNEL_ID:
+        return
+    try:
+        await bot.copy_message(STORAGE_CHANNEL_ID, chat_id, message_id)
+    except Exception as e:
+        logger.warning(f"Storage channel copy failed: {e}")
+
+async def notify_admins_upload(user_id, full_name, file_name, file_type, aid, file_id=None, file_path=None):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Yes", callback_data=f"apr:{aid}"),
+        InlineKeyboardButton(text="❌ No", callback_data=f"rej:{aid}")
+    ]])
+    caption = (f"📥 <b>New script — approval chahiye</b>\n\n"
+               f"👤 <b>User:</b> {esc(full_name)} (<code>{user_id}</code>)\n"
+               f"📄 <b>File:</b> <code>{esc(file_name)}</code>\n"
+               f"📦 <b>Type:</b> {file_type}\n\n"
+               f"Yes = user run kar payega, No = reject.")
+
+    async def _one(admin_id):
+        try:
+            if file_id:
+                await bot.send_document(admin_id, file_id, caption=caption, reply_markup=kb, parse_mode="HTML")
+            elif file_path:
+                await bot.send_document(admin_id, FSInputFile(file_path), caption=caption, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"Approval notify failed for admin {admin_id}: {e}")
+
+    await asyncio.gather(*[_one(a) for a in list(admin_ids)])
+
+@dp.callback_query(F.data.startswith("apr:"))
+async def callback_approve_upload(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        aid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid id!", show_alert=True)
+        return
+    rec = approvals_by_id.get(aid)
+    if not rec:
+        await callback.answer("❌ Approval request nahi mila!", show_alert=True)
+        return
+    user_id, file_name = rec
+    if approval_status(user_id, file_name) != 'pending':
+        await callback.answer("Ye already decide ho chuka hai.", show_alert=True)
+        return
+    approval_decide(aid, 'approved')
+    try:
+        await callback.message.edit_caption(
+            caption=(callback.message.caption or '') + f"\n\n✅ <b>Approved</b> by {esc(callback.from_user.full_name)}",
+            reply_markup=None, parse_mode="HTML")
+    except Exception:
+        pass
+    await callback.answer("✅ Approved!")
+    ref = _file_ref(file_name)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Run Now", callback_data=f"run_script:{ref}")],
+        [InlineKeyboardButton(text="📁 My Files", callback_data="check_files")]
+    ])
+    try:
+        await bot.send_message(user_id,
+            f"✅ <b>Approved!</b>\n\n📄 <code>{esc(file_name)}</code> admin ne approve kar diya — ab aap run kar sakte ho.",
+            reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.warning(f"Could not notify user {user_id}: {e}")
+
+@dp.callback_query(F.data.startswith("rej:"))
+async def callback_reject_upload(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        aid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid id!", show_alert=True)
+        return
+    rec = approvals_by_id.get(aid)
+    if not rec:
+        await callback.answer("❌ Approval request nahi mila!", show_alert=True)
+        return
+    user_id, file_name = rec
+    if approval_status(user_id, file_name) != 'pending':
+        await callback.answer("Ye already decide ho chuka hai.", show_alert=True)
+        return
+    await state.set_state(RejectState.reason)
+    await state.update_data(aid=aid)
+    await callback.answer()
+    await bot.send_message(callback.from_user.id,
+        f"❌ <b>Reject:</b> <code>{esc(file_name)}</code>\n\n"
+        f"Reason likh ke bhejo (optional). Bina reason ke reject karne ke liye /skip bhejo.",
+        parse_mode="HTML")
+
+async def _finish_reject(message: types.Message, aid, reason):
+    rec = approval_decide(aid, 'rejected', reason or '')
+    if not rec:
+        await message.answer("❌ Request nahi mila.")
+        return
+    user_id, file_name = rec
+    await message.answer(f"❌ <code>{esc(file_name)}</code> rejected." + (f"\nReason: {esc(reason)}" if reason else ""), parse_mode="HTML")
+    try:
+        await bot.send_message(user_id,
+            f"❌ <b>Script rejected</b>\n\n📄 <code>{esc(file_name)}</code>\n"
+            + (f"💬 <b>Reason:</b> {esc(reason)}\n" if reason else "")
+            + f"\nAap ise run nahi kar sakte. Support: {YOUR_USERNAME}",
+            parse_mode="HTML")
+    except Exception:
+        pass
+
+@dp.message(RejectState.reason, Command("skip"))
+async def reject_skip(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    await _finish_reject(message, data.get('aid'), '')
+
+@dp.message(RejectState.reason, F.text)
+async def reject_reason(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    await _finish_reject(message, data.get('aid'), (message.text or '').strip())
 
 @dp.message(F.document)
 async def handle_document(message: types.Message):
     user_id = message.from_user.id
-    
+
     if user_id in banned_users:
-        await message.answer("🚫 You are banned from using this bot!")
+        await message.answer(banned_text(), parse_mode="HTML")
         return
-    
+
     if bot_locked and user_id not in admin_ids:
         await message.answer("🔒 Bot is currently locked!")
         return
-    
+
+    # user ko register karo — bina /start ke upload karne par bhi /users me dikhe
+    if user_id not in active_users:
+        active_users.add(user_id)
+        try:
+            now0 = datetime.now().isoformat()
+            conn0 = sqlite3.connect(DATABASE_PATH)
+            c0 = conn0.cursor()
+            c0.execute('INSERT OR IGNORE INTO active_users (user_id, join_date, last_active, full_name) VALUES (?, ?, ?, ?)',
+                       (user_id, now0, now0, message.from_user.full_name))
+            c0.execute('UPDATE active_users SET last_active = ?, full_name = ? WHERE user_id = ?',
+                       (now0, message.from_user.full_name, user_id))
+            conn0.commit()
+            conn0.close()
+        except Exception:
+            pass
+
     document = message.document
-    file_name = document.file_name
+    file_name = _safe_file_name(document.file_name or '')
+    if not file_name:
+        await message.answer("❌ Invalid file name!")
+        return
     file_ext = os.path.splitext(file_name)[1].lower()
-    
+
     if file_ext not in ['.py', '.js', '.zip']:
         await message.answer("❌ Only .py, .js, and .zip files are supported!")
         return
-    
-    current_files = len(user_files.get(user_id, []))
-    limit = get_user_file_limit(user_id)
-    
-    if current_files >= limit:
-        await message.answer(f"❌ Upload limit reached! ({current_files}/{limit})")
+
+    if (document.file_size or 0) > 20 * 1024 * 1024:
+        await message.answer("❌ File 20 MB se badi hai — Telegram bot limit 20 MB hai.")
         return
-    
+
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
     user_folder.mkdir(exist_ok=True)
-    
+    _lock_user_folder(user_folder, user_id)
     file_path = user_folder / file_name
-    
+
+    used = user_storage_used(user_id)
+    old_size = file_path.stat().st_size if file_path.exists() else 0
+    if used - old_size + (document.file_size or 0) > USER_STORAGE_LIMIT:
+        await message.answer(
+            f"❌ <b>Storage full!</b>\n\n"
+            f"💾 Aapka quota: {USER_STORAGE_LIMIT / 1048576:.0f} MB\n"
+            f"📊 Use ho raha: {used / 1048576:.2f} MB\n"
+            f"📄 Is file ka size: {(document.file_size or 0) / 1048576:.2f} MB\n\n"
+            f"Kuch files delete karke jagah banao (📁 My Files → 🗑️ Delete).",
+            parse_mode="HTML")
+        return
+
     try:
-        file_size_kb = document.file_size / 1024
-        
-        status_msg = await message.answer(
-            f"📤 <b>Preparing upload...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓░░░░░░░░░ 0%",
-            parse_mode="HTML"
-        )
-        
-        await asyncio.sleep(0.3)
-        await status_msg.edit_text(
-            f"📥 <b>Downloading...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓░░░░░░░ 30%",
-            parse_mode="HTML"
-        )
-        
-        await bot.download(document, destination=file_path)
-        
-        asyncio.create_task(_archive_upload(message, file_path, file_name, file_ext))
-        
-        await status_msg.edit_text(
-            f"💾 <b>Saving to database...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓▓▓▓▓░░░ 70%",
-            parse_mode="HTML"
-        )
-        
+        file_size_kb = (document.file_size or 0) / 1024
+        big = (document.file_size or 0) > 2 * 1024 * 1024
+
+        # chhoti file: koi "Downloading..." message nahi — seedha final reply
+        status_msg = None
+        if big:
+            status_msg = await message.answer(
+                f"📥 <b>Downloading...</b>\n📄 <code>{esc(file_name)}</code> · {file_size_kb:.1f} KB",
+                parse_mode="HTML")
+
+        await bot.download(document, destination=file_path, chunk_size=512 * 1024)
+        _chown_path(file_path, _user_uid(user_id))
+
+        if file_ext in ('.py', '.js') and _looks_like_host_attack(file_path):
+            try:
+                file_path.unlink()
+            except Exception:
+                pass
+            blocked_text = "🚫 <b>Blocked!</b>\n\nYe script host ki files padhne ki koshish karti hai, isliye upload reject ho gaya."
+            if status_msg:
+                await safe_edit(status_msg, blocked_text, parse_mode="HTML")
+            else:
+                await message.answer(blocked_text, parse_mode="HTML")
+            return
+
+        # storage channel me silent copy — background me, reply block na ho
+        if STORAGE_CHANNEL_ID:
+            asyncio.create_task(_bg_storage_copy(message.chat.id, message.message_id))
+
         if user_id not in user_files:
             user_files[user_id] = []
-        
+        user_files[user_id] = [f for f in user_files[user_id] if f[0] != file_name]
         user_files[user_id].append((file_name, file_ext[1:]))
-        
+
+        # ek hi DB connection: file row + stats + approval row
         conn = sqlite3.connect(DATABASE_PATH)
         c = conn.cursor()
         now = datetime.now().isoformat()
         c.execute('INSERT OR REPLACE INTO user_files (user_id, file_name, file_type, upload_date) VALUES (?, ?, ?, ?)',
                   (user_id, file_name, file_ext[1:], now))
         c.execute('UPDATE bot_stats SET stat_value = stat_value + 1 WHERE stat_name = ?', ('total_uploads',))
+        aid = None
+        if file_ext != '.zip' and not is_whitelisted(user_id):
+            c.execute('DELETE FROM approvals WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+            c.execute('INSERT INTO approvals (user_id, file_name, file_type, status, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                      (user_id, file_name, file_ext[1:], 'pending', '', now))
+            aid = c.lastrowid
         conn.commit()
         conn.close()
-        
         bot_stats['total_uploads'] = bot_stats.get('total_uploads', 0) + 1
-        
-        await status_msg.edit_text(
-            f"✅ <b>Finalizing...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓▓▓▓▓▓▓▓ 100%",
-            parse_mode="HTML"
-        )
-        
-        await asyncio.sleep(0.5)
-        
+        _usage_cache.pop(user_id, None)
+        if aid:
+            approvals[(user_id, file_name)] = {'id': aid, 'status': 'pending', 'reason': '', 'created': now}
+            approvals_by_id[aid] = (user_id, file_name)
+
+        ref = _file_ref(file_name)
+        base_rows = [
+            [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{ref}"),
+             InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{ref}")],
+            [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
+             InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
+        ]
+
         if file_ext == '.zip':
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="📦 Extract ZIP", callback_data=f"extract_zip:{file_name}"),
-                 InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
-                [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
-                 InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
-                [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
-                 InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📦 Extract ZIP", callback_data=f"extract_zip:{ref}")],
+                *base_rows
             ])
+            text = f"""✅ <b>ZIP uploaded!</b>
+
+📄 <code>{esc(file_name)}</code>
+💾 {file_size_kb:.1f} KB
+
+Extract karo to andar ki .py/.js files approval pe jayengi."""
+        elif is_whitelisted(user_id):
+            kb = InlineKeyboardMarkup(inline_keyboard=base_rows)
+            text = f"""✅ <b>Uploaded!</b>
+
+📄 <code>{esc(file_name)}</code>
+💾 {file_size_kb:.1f} KB
+♻️ <b>Status:</b> Whitelisted — approval nahi chahiye
+
+My Files me jaake Run kar sakte ho."""
         else:
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="▶️ Run Now", callback_data=f"run_script:{file_name}"),
-                 InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
-                [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
-                 InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
-                [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
-                 InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
-            ])
-        
-        await status_msg.edit_text(
-            f"""
-╔═══════════════════════╗
-    ✅ <b>UPLOAD SUCCESS!</b> ✅
-╚═══════════════════════╝
+            kb = InlineKeyboardMarkup(inline_keyboard=base_rows)
+            text = f"""✅ <b>Uploaded!</b>
 
-📄 <b>File:</b> <code>{file_name}</code>
-📦 <b>Type:</b> {file_ext[1:].upper()}
-💾 <b>Size:</b> {document.file_size / 1024:.2f} KB
-📊 <b>Usage:</b> {current_files + 1} files (Unlimited ♾️)
+📄 <code>{esc(file_name)}</code>
+💾 {file_size_kb:.1f} KB
+⏳ <b>Status:</b> Admin approval pending
 
-🎉 File uploaded successfully!
-""",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
+Approve hone par aapko message aayega, phir Run kar sakte ho."""
+
+        text += f"\n\n💾 <b>Storage:</b> {quota_text(user_id)}"
+
+        if status_msg:
+            await safe_edit(status_msg, text, kb, parse_mode="HTML")
+        else:
+            await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+        # admin ko approval request background me (user ka reply already ja chuka)
+        if aid:
+            asyncio.create_task(notify_admins_upload(user_id, message.from_user.full_name, file_name,
+                                                     file_ext[1:], aid, file_id=document.file_id))
     except Exception as e:
         logger.error(f"Error uploading file: {e}")
-        await message.answer(f"❌ Upload failed: {str(e)}")
+        await message.answer(f"❌ Upload failed: {e}")
 
 @dp.callback_query(F.data.startswith("run_script:"))
 async def callback_run_script(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
-    
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
+
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
     file_path = user_folder / file_name
-    
+
     if not file_path.exists():
         await callback.answer("❌ File not found!", show_alert=True)
         return
-    
-    script_key = f"{user_id}_{file_name}"
-    
-    if script_key in bot_scripts:
+
+    file_ext = file_path.suffix.lower()
+    if file_ext not in ('.py', '.js'):
+        await callback.answer("❌ Cannot run this file type!", show_alert=True)
+        return
+
+    st = approval_status(user_id, file_name)
+    if st == 'pending':
+        await callback.answer("⏳ Ye script abhi admin approval ka wait kar rahi hai.", show_alert=True)
+        return
+    if st == 'rejected':
+        reason = (approvals.get((user_id, file_name)) or {}).get('reason') or ''
+        await callback.answer("❌ Rejected" + (f": {reason}" if reason else ""), show_alert=True)
+        return
+
+    script_key = _script_key(user_id, file_name)
+    if _script_alive(script_key):
         await callback.answer("⚠️ Script is already running!", show_alert=True)
         return
-    
-    file_ext = file_path.suffix.lower()
-    
+
+    running_now = sum(1 for k in list(bot_scripts)
+                      if bot_scripts[k].get('script_owner_id') == user_id and _script_alive(k))
+    if running_now >= MAX_RUNNING_PER_USER and user_id not in admin_ids:
+        await callback.answer(f"⚠️ Max {MAX_RUNNING_PER_USER} scripts ek saath chal sakti hain — pehle koi band karo.", show_alert=True)
+        return
+
+    if _looks_like_host_attack(file_path):
+        await callback.answer("🚫 Ye script blocked hai — host ki files padhne ki koshish.", show_alert=True)
+        return
+
+    _lock_user_folder(user_folder, user_id)
+
     try:
-        log_file_path = user_folder / f"{file_path.stem}.log"
-        log_file = open(log_file_path, 'w')
-        
+        pre_log = ''
         if file_ext == '.py':
             status_msg = await callback.message.answer("📦 <i>Checking dependencies...</i>", parse_mode="HTML")
-            installed, failed = install_missing_dependencies(file_path)
+            installed, failed = await asyncio.to_thread(install_missing_dependencies, file_path)
             if installed:
-                log_file.write(f"[AUTO-INSTALLER] Installed: {', '.join(installed)}\n")
+                pre_log += f"[AUTO-INSTALLER] Installed: {', '.join(installed)}\n"
             if failed:
-                log_file.write(f"[AUTO-INSTALLER] Failed to install: {', '.join(failed)}\n")
-            log_file.flush()
+                pre_log += f"[AUTO-INSTALLER] Failed to install: {', '.join(failed)}\n"
             try:
                 await status_msg.delete()
             except Exception:
                 pass
 
-            process = subprocess.Popen(
-                [sys.executable, str(file_path)],
-                cwd=str(user_folder),
-                stdout=log_file,
-                stderr=log_file
-            )
-        elif file_ext == '.js':
-            process = subprocess.Popen(
-                ['node', str(file_path)],
-                cwd=str(user_folder),
-                stdout=log_file,
-                stderr=log_file
-            )
-        else:
-            log_file.close()
-            await callback.answer("❌ Cannot run this file type!", show_alert=True)
-            return
-        
-        bot_scripts[script_key] = {
-            'process': process,
-            'file_name': file_name,
-            'script_owner_id': user_id,
-            'start_time': datetime.now(),
-            'user_folder': str(user_folder),
-            'type': file_ext[1:],
-            'log_file': log_file
-        }
-        
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('UPDATE bot_stats SET stat_value = stat_value + 1 WHERE stat_name = ?', ('total_runs',))
-        conn.commit()
-        conn.close()
+        script_key = _spawn_script(user_id, file_name, pre_log)
+        process = bot_scripts[script_key]['process']
+
+        _db('UPDATE bot_stats SET stat_value = stat_value + 1 WHERE stat_name = ?', ('total_runs',))
         bot_stats['total_runs'] = bot_stats.get('total_runs', 0) + 1
-        
-        try:
-            await callback.answer(f"✅ Script started! (PID: {process.pid})", show_alert=True)
-        except Exception:
-            await callback.message.answer(f"✅ Script started! (PID: {process.pid})")
-        
+
+        await callback.answer(f"✅ Script started! (PID: {process.pid})", show_alert=True)
+
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_script:{script_key}")],
-            [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}")],
+            [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{_file_ref(file_name)}")],
             [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
         ])
-        
-        await callback.message.edit_reply_markup(reply_markup=keyboard)
-        
+        try:
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
+        except Exception:
+            pass
     except Exception as e:
         logger.error(f"Error running script: {e}")
-        await callback.answer(f"❌ Error: {str(e)}", show_alert=True)
+        await callback.answer(f"❌ Error: {e}", show_alert=True)
 
 @dp.callback_query(F.data.startswith("view_log:"))
 async def callback_view_log(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
-    file_stem = Path(file_name).stem
-    log_path = user_folder / f"{file_stem}.log"
+    log_path = user_folder / f"{Path(file_name).stem}.log"
 
     if not log_path.exists():
         await callback.answer("❌ Koi log nahi mila. Pehle script run karo.", show_alert=True)
         return
 
     try:
-        content = log_path.read_text(errors='replace').strip()
-        script_key = f"{user_id}_{file_name}"
-        running_note = "🟢 Status: Running" if script_key in bot_scripts else "🔴 Status: Stopped/Exited"
+        with open(log_path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 6000))
+            content = f.read().decode('utf-8', errors='replace').strip()
+        if size > 6000:
+            content = "...(purana hissa chhoda)...\n" + content
+        running = _script_alive(_script_key(user_id, file_name))
+        running_note = "🟢 Status: Running" if running else "🔴 Status: Stopped/Exited"
 
         if not content:
-            content = "(Abhi tak koi output nahi — script chup-chaap chal rahi hai)"
+            content = "(Abhi tak koi output nahi)"
         elif len(content) > 3500:
             content = "...(truncated)...\n" + content[-3500:]
 
@@ -1131,217 +2067,256 @@ async def callback_view_log(callback: types.CallbackQuery):
     📋 <b>SCRIPT OUTPUT</b> 📋
 ╚═══════════════════════╝
 
-📄 <b>File:</b> <code>{file_name}</code>
+📄 <b>File:</b> <code>{esc(file_name)}</code>
 {running_note}
 
-<pre>{content}</pre>"""
+<pre>{esc(content)}</pre>"""
 
         back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"view_log:{file_name}")],
+            [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"view_log:{_file_ref(file_name)}")],
             [InlineKeyboardButton(text="📁 My Files", callback_data="check_files")]
         ])
-        await callback.message.answer(text, reply_markup=back_keyboard, parse_mode="HTML")
+        await safe_edit(callback.message, text, back_keyboard, parse_mode="HTML")
         await callback.answer()
     except Exception as e:
-        await callback.answer(f"❌ Log read error: {str(e)}", show_alert=True)
+        await callback.answer(f"❌ Log read error: {e}", show_alert=True)
 
 @dp.callback_query(F.data.startswith("stop_script:"))
 async def callback_stop_script(callback: types.CallbackQuery):
     script_key = callback.data.split(":", 1)[1]
-    
-    if script_key not in bot_scripts:
+
+    info = bot_scripts.get(script_key)
+    if not info:
         await callback.answer("❌ Script not found or already stopped!", show_alert=True)
         return
-    
-    try:
-        script_info = bot_scripts[script_key]
-        process = script_info['process']
-        log_file = script_info.get('log_file')
-        
-        if log_file and not log_file.closed:
-            log_file.close()
-        
-        parent = psutil.Process(process.pid)
-        children = parent.children(recursive=True)
-        
-        for child in children:
-            child.terminate()
-        
-        parent.terminate()
-        
-        del bot_scripts[script_key]
-        
-        await callback.answer("✅ Script stopped successfully!", show_alert=True)
-        
-        if callback.from_user.id in admin_ids:
-            await callback.message.edit_text("🛑 Script stopped!", parse_mode="HTML")
-        else:
-            await callback_back_to_main(callback)
-        
-    except Exception as e:
-        logger.error(f"Error stopping script: {e}")
-        await callback.answer(f"❌ Error: {str(e)}", show_alert=True)
+
+    owner_id = info.get('script_owner_id')
+    if callback.from_user.id != owner_id and callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Ye script aapki nahi hai!", show_alert=True)
+        return
+
+    _stop_script(script_key)
+    await callback.answer("✅ Script stopped successfully!", show_alert=True)
+
+    if callback.from_user.id in admin_ids:
+        await safe_edit(callback.message, "🛑 Script stopped!")
+    else:
+        user_id = callback.from_user.id
+        welcome = f"""╔═══════════════════════╗
+    🏠 <b>MAIN MENU</b> 🏠
+╚═══════════════════════╝
+
+👤 <b>User:</b> {esc(callback.from_user.full_name)}
+🆔 <b>ID:</b> <code>{user_id}</code>
+
+Use buttons below to navigate 👇
+"""
+        await safe_edit(callback.message, welcome, get_main_keyboard(user_id), parse_mode="HTML")
 
 @dp.callback_query(F.data.startswith("extract_zip:"))
 async def callback_extract_zip(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
-    
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
+
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
     zip_path = user_folder / file_name
-    
+
     if not zip_path.exists():
         await callback.answer("❌ ZIP file not found!", show_alert=True)
         return
-    
+
     if not zipfile.is_zipfile(zip_path):
         await callback.answer("❌ Invalid ZIP file!", show_alert=True)
         return
-    
+
     try:
-        status_text = f"""
-╔═══════════════════════╗
+        await safe_edit(callback.message, f"""╔═══════════════════════╗
     📦 <b>EXTRACTING ZIP</b> 📦
 ╚═══════════════════════╝
 
-📄 File: <code>{file_name}</code>
-⏳ Status: <b>Extracting...</b>
+📄 File: <code>{esc(file_name)}</code>
+⏳ Status: <b>Extracting...</b>""", parse_mode="HTML")
 
-Please wait...
-"""
-        await callback.message.edit_text(status_text, parse_mode="HTML")
-        
         with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            total_new = sum(i.file_size for i in zip_ref.infolist() if not i.is_dir())
+            zip_size = zip_path.stat().st_size if zip_path.exists() else 0
+            if user_storage_used(user_id) - zip_size + total_new > USER_STORAGE_LIMIT:
+                await safe_edit(callback.message,
+                    "❌ <b>Quota full!</b>\n\nZIP extract karne se aapka 5 MB storage bhar jayega. "
+                    "Pehle kuch files delete karo (📁 My Files → 🗑️ Delete).", parse_mode="HTML")
+                await callback.answer("❌ Quota full!", show_alert=True)
+                return
             zip_ref.extractall(user_folder)
             all_files = zip_ref.namelist()
-        
-        registered_files = []
+
+        _lock_user_folder(user_folder, user_id)
+        _chown_user_tree(user_folder, _user_uid(user_id))
+
+        blocked_files = []
+        safe_files = []
+        for ef in all_files:
+            if not ef.endswith('/') and Path(ef).suffix.lower() in ('.py', '.js'):
+                p = user_folder / ef
+                if p.exists() and _looks_like_host_attack(p):
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
+                    blocked_files.append(Path(ef).name)
+                    continue
+            safe_files.append(ef)
+        all_files = safe_files
+
+        registered_names = []
         conn = sqlite3.connect(DATABASE_PATH)
         c = conn.cursor()
         now = datetime.now().isoformat()
-        
+
         for extracted_file in all_files:
             if extracted_file.endswith('/'):
                 continue
-            
+
             file_path = Path(extracted_file)
             file_ext = file_path.suffix.lower()
-            
-            if file_ext in ['.py', '.js']:
-                just_name = file_path.name
-                
-                # Agar file kisi subfolder mein extract hui hai, use root user_folder mein move karo
-                # taaki baad mein run karte waqt file mil jaye (registration sirf naam track karta hai)
-                extracted_full_path = user_folder / extracted_file
-                target_path = user_folder / just_name
-                if extracted_full_path.exists() and extracted_full_path != target_path:
-                    if not target_path.exists():
-                        extracted_full_path.rename(target_path)
-                        just_name = target_path.name
-                    else:
-                        # Naam already exist karta hai to unique bana do (overwrite se bachne ke liye)
-                        stem, suf = target_path.stem, target_path.suffix
-                        counter = 1
+
+            # har file root folder me — .py/.js ke saath data/json/txt bhi
+            just_name = file_path.name
+            extracted_full_path = user_folder / extracted_file
+            target_path = user_folder / just_name
+            if extracted_full_path.exists() and extracted_full_path != target_path:
+                if not target_path.exists():
+                    extracted_full_path.rename(target_path)
+                else:
+                    stem, suf = target_path.stem, target_path.suffix
+                    counter = 1
+                    new_target = user_folder / f"{stem}_{counter}{suf}"
+                    while new_target.exists():
+                        counter += 1
                         new_target = user_folder / f"{stem}_{counter}{suf}"
-                        while new_target.exists():
-                            counter += 1
-                            new_target = user_folder / f"{stem}_{counter}{suf}"
-                        extracted_full_path.rename(new_target)
-                        just_name = new_target.name
-                
+                    extracted_full_path.rename(new_target)
+                    just_name = new_target.name
+
+            if file_ext in ['.py', '.js']:
                 if user_id not in user_files:
                     user_files[user_id] = []
-                
-                user_files[user_id].append((just_name, file_ext[1:]))
-                
+                if not any(f[0] == just_name for f in user_files[user_id]):
+                    user_files[user_id].append((just_name, file_ext[1:]))
+
                 c.execute('INSERT OR REPLACE INTO user_files (user_id, file_name, file_type, upload_date) VALUES (?, ?, ?, ?)',
                           (user_id, just_name, file_ext[1:], now))
-                
-                registered_files.append(just_name)
-        
+                registered_names.append(just_name)
+
         if user_id in user_files:
             user_files[user_id] = [f for f in user_files[user_id] if f[0] != file_name]
-        
+
         c.execute('DELETE FROM user_files WHERE user_id = ? AND file_name = ?', (user_id, file_name))
         c.execute('DELETE FROM favorites WHERE user_id = ? AND file_name = ?', (user_id, file_name))
         conn.commit()
         conn.close()
-        
+
         if zip_path.exists():
             zip_path.unlink()
-        
-        registered_text = "\n".join([f"  • <code>{f}</code>" for f in registered_files[:10]])
-        if len(registered_files) > 10:
-            registered_text += f"\n  ... and {len(registered_files) - 10} more files"
-        elif len(registered_files) == 0:
+        _usage_cache.pop(user_id, None)
+
+        # har extracted script admin approval pe — ek hi DB connection
+        registered = []
+        if registered_names and not is_whitelisted(user_id):
+            now2 = datetime.now().isoformat()
+            conn2 = sqlite3.connect(DATABASE_PATH)
+            c2 = conn2.cursor()
+            for just_name in registered_names:
+                ftype = Path(just_name).suffix.lstrip('.').lower()
+                c2.execute('DELETE FROM approvals WHERE user_id = ? AND file_name = ?', (user_id, just_name))
+                c2.execute('INSERT INTO approvals (user_id, file_name, file_type, status, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                           (user_id, just_name, ftype, 'pending', '', now2))
+                aid = c2.lastrowid
+                approvals[(user_id, just_name)] = {'id': aid, 'status': 'pending', 'reason': '', 'created': now2}
+                approvals_by_id[aid] = (user_id, just_name)
+                registered.append((just_name, aid))
+            conn2.commit()
+            conn2.close()
+
+        registered_text = "\n".join([f"  • <code>{esc(f)}</code>" for f in registered_names[:10]])
+        if len(registered_names) > 10:
+            registered_text += f"\n  ... and {len(registered_names) - 10} more files"
+        elif not registered_names:
             registered_text = "  <i>No .py or .js files found</i>"
-        
-        current_count = len(user_files.get(user_id, []))
-        limit = get_user_file_limit(user_id)
-        
-        success_text = f"""
-╔═══════════════════════╗
+
+        blocked_line = ""
+        if blocked_files:
+            blocked_line = f"🚫 <b>Blocked:</b> {esc(', '.join(blocked_files[:5]))}\n"
+
+        approval_note = ("♻️ <b>Whitelisted — approval nahi chahiye</b>" if is_whitelisted(user_id)
+                         else f"⏳ <b>Approval pending:</b> {len(registered_names)} script(s)")
+        success_text = f"""╔═══════════════════════╗
     ✅ <b>EXTRACTION SUCCESS!</b> ✅
 ╚═══════════════════════╝
 
-📄 <b>ZIP File:</b> <code>{file_name}</code>
-📊 <b>Total Extracted:</b> {len(all_files)} files
-✅ <b>Registered:</b> {len(registered_files)} files (.py, .js)
-🗑️ <b>ZIP Deleted:</b> Automatically
-
-<b>📋 Registered Files:</b>
+📄 <b>ZIP:</b> <code>{esc(file_name)}</code>
+📊 <b>Extracted:</b> {len(all_files)} files
+{approval_note}
+{blocked_line}
+<b>📋 Scripts:</b>
 {registered_text}
 
-📦 <b>Your Files:</b> {current_count} (Unlimited ♾️)
+Approval ke baad inhe run kar paoge."""
 
-✨ Extraction completed successfully!
-"""
-        
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
         ])
-        
-        await callback.message.edit_text(success_text, reply_markup=keyboard, parse_mode="HTML")
-        await callback.answer("✅ ZIP extracted & registered!")
-        
+
+        await safe_edit(callback.message, success_text, keyboard, parse_mode="HTML")
+        await callback.answer("✅ ZIP extracted!")
+
+        for just_name, aid in registered:
+            asyncio.create_task(notify_admins_upload(user_id, callback.from_user.full_name, just_name,
+                                                     Path(just_name).suffix.lstrip('.').lower(), aid,
+                                                     file_path=user_folder / just_name))
+
     except zipfile.BadZipFile:
         await callback.answer("❌ Corrupted ZIP file!", show_alert=True)
     except Exception as e:
         logger.error(f"Error extracting ZIP: {e}")
-        await callback.answer(f"❌ Extraction failed: {str(e)}", show_alert=True)
+        await callback.answer(f"❌ Extraction failed: {e}", show_alert=True)
 
 @dp.callback_query(F.data.startswith("delete_file:"))
 async def callback_delete_file(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    file_name = callback.data.split(":", 1)[1]
-    
+    ref = _safe_file_name(callback.data.split(":", 1)[1])
+    file_name = _resolve_file_ref(user_id, ref)
+    if not file_name:
+        await callback.answer("❌ File nahi mila!", show_alert=True)
+        return
+
     user_folder = UPLOAD_BOTS_DIR / str(user_id)
     file_path = user_folder / file_name
-    
+
     try:
         if file_path.exists():
             file_path.unlink()
-        
+
         if user_id in user_files:
             user_files[user_id] = [f for f in user_files[user_id] if f[0] != file_name]
-        
+
         if file_name in user_favorites.get(user_id, []):
             user_favorites[user_id].remove(file_name)
-        
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('DELETE FROM user_files WHERE user_id = ? AND file_name = ?', (user_id, file_name))
-        c.execute('DELETE FROM favorites WHERE user_id = ? AND file_name = ?', (user_id, file_name))
-        conn.commit()
-        conn.close()
-        
-        await callback.answer("✅ File deleted successfully!", show_alert=True)
-        await callback_check_files(callback)
-        
+
+        approvals.pop((user_id, file_name), None)
+        _usage_cache.pop(user_id, None)
+        _db('DELETE FROM user_files WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+        _db('DELETE FROM favorites WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+        _db('DELETE FROM approvals WHERE user_id = ? AND file_name = ?', (user_id, file_name))
+
+        await callback.answer("✅ File deleted!")
+        await show_files(callback)
     except Exception as e:
         logger.error(f"Error deleting file: {e}")
-        await callback.answer(f"❌ Error: {str(e)}", show_alert=True)
+        await callback.answer(f"❌ Error: {e}", show_alert=True)
 
 @dp.callback_query(F.data == "admin_total_users")
 async def callback_admin_total_users(callback: types.CallbackQuery):
@@ -1623,28 +2598,8 @@ async def callback_admin_ban_user(callback: types.CallbackQuery):
     if callback.from_user.id not in admin_ids:
         await callback.answer("❌ Admin only!", show_alert=True)
         return
-    
-    text = f"""
-╔═══════════════════════╗
-    🚫 <b>BAN USER</b> 🚫
-╚═══════════════════════╝
-
-<b>Currently Banned:</b> {len(banned_users)} users
-
-To ban a user, use:
-<code>/ban USER_ID REASON</code>
-
-<b>Example:</b>
-<code>/ban 123456789 Spam</code>
-
-Banned users cannot use the bot!
-"""
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    text, kb = banned_list_view()
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "admin_unban_user")
@@ -1652,29 +2607,181 @@ async def callback_admin_unban_user(callback: types.CallbackQuery):
     if callback.from_user.id not in admin_ids:
         await callback.answer("❌ Admin only!", show_alert=True)
         return
-    
-    text = f"""
-╔═══════════════════════╗
-    ✅ <b>UNBAN USER</b> ✅
+    text, kb = banned_list_view()
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+def banned_list_view():
+    ids = sorted(banned_users)
+    text = f"""╔═══════════════════════╗
+    🚫 <b>BAN / UNBAN</b> 🚫
 ╚═══════════════════════╝
 
-<b>Banned Users:</b> {len(banned_users)}
+<b>Banned Users:</b> {len(ids)}
 
 """
-    
-    if banned_users:
-        text += "<b>List:</b>\n"
-        for ban_id in list(banned_users)[:10]:
-            text += f"🚫 <code>{ban_id}</code>\n"
-    
-    text += "\n<b>To unban:</b>\n<code>/unban USER_ID</code>"
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    if ids:
+        for bid in ids[:20]:
+            text += f"🚫 <code>{bid}</code>\n"
+        if len(ids) > 20:
+            text += f"... and {len(ids) - 20} more\n"
+    else:
+        text += "✅ Koi banned user nahi hai.\n"
+    text += ("\n<b>Ban karne ke liye:</b>\n<code>/ban USER_ID REASON</code>\n\n"
+             "Banned user ka koi command/button kaam nahi karega aur uske chalte hue scripts turant band ho jayenge.")
+    buttons = []
+    for bid in ids[:10]:
+        buttons.append([InlineKeyboardButton(text=f"✅ Unban {bid}", callback_data=f"unban_user:{bid}")])
+    buttons.append([InlineKeyboardButton(text="🔄 Refresh", callback_data="admin_ban_user")])
+    buttons.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+@dp.callback_query(F.data.startswith("unban_user:"))
+async def callback_unban_user(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        target = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid user id!", show_alert=True)
+        return
+    if target not in banned_users:
+        await callback.answer("❌ Ye user banned nahi hai!", show_alert=True)
+        return
+    unban_user(target)
+    text, kb = banned_list_view()
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer(f"✅ {target} unbanned!")
+
+def whitelist_view():
+    ids = sorted(whitelist)
+    text = f"""╔═══════════════════════╗
+    ✅ <b>WHITELIST</b> ✅
+╚═══════════════════════╝
+
+Ye users bina admin approval ke upload kar sakte hain.
+
+<b>Whitelisted:</b> {len(ids)}
+
+"""
+    if ids:
+        for wid in ids[:20]:
+            text += f"✅ <code>{wid}</code>\n"
+        if len(ids) > 20:
+            text += f"... and {len(ids) - 20} more\n"
+    else:
+        text += "Koi whitelisted user nahi.\n"
+    text += "\n<b>Add:</b> <code>/whitelist USER_ID</code>\n<b>Remove:</b> <code>/unwhitelist USER_ID</code>"
+    buttons = []
+    for wid in ids[:10]:
+        buttons.append([InlineKeyboardButton(text=f"❌ Remove {wid}", callback_data=f"unwhitelist:{wid}")])
+    buttons.append([InlineKeyboardButton(text="🔄 Refresh", callback_data="admin_whitelist")])
+    buttons.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+@dp.callback_query(F.data == "admin_whitelist")
+async def callback_admin_whitelist(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    text, kb = whitelist_view()
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("unwhitelist:"))
+async def callback_unwhitelist(callback: types.CallbackQuery):
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    try:
+        target = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("❌ Invalid id!", show_alert=True)
+        return
+    if target not in whitelist:
+        await callback.answer("Ye user whitelist me nahi hai.", show_alert=True)
+        return
+    whitelist_remove(target)
+    text, kb = whitelist_view()
+    await safe_edit(callback.message, text, kb, parse_mode="HTML")
+    await callback.answer(f"❌ {target} removed from whitelist")
+
+@dp.message(Command("whitelist"))
+async def cmd_whitelist(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    args = message.text.split()
+    if len(args) != 2:
+        await message.answer("Usage: /whitelist USER_ID")
+        return
+    try:
+        target = int(args[1])
+    except ValueError:
+        await message.answer("❌ Invalid USER_ID!")
+        return
+    whitelist_add(target)
+    await message.answer(f"✅ User <code>{target}</code> whitelisted — ab inhe upload approval nahi chahiye.", parse_mode="HTML")
+    try:
+        await bot.send_message(target, "✅ Aapko whitelist kar diya gaya hai — ab aapke uploads bina approval ke approve ho jayenge.")
+    except Exception:
+        pass
+
+@dp.message(Command("unwhitelist"))
+async def cmd_unwhitelist(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    args = message.text.split()
+    if len(args) != 2:
+        await message.answer("Usage: /unwhitelist USER_ID")
+        return
+    try:
+        target = int(args[1])
+    except ValueError:
+        await message.answer("❌ Invalid USER_ID!")
+        return
+    whitelist_remove(target)
+    await message.answer(f"✅ User <code>{target}</code> whitelist se hata diya.", parse_mode="HTML")
+
+# ── FORCE JOIN: join request aane par chat id seekho ──
+@dp.chat_join_request()
+async def on_chat_join_request(update: types.ChatJoinRequest):
+    chat = update.chat
+    link = ''
+    try:
+        if update.invite_link and update.invite_link.invite_link:
+            link = update.invite_link.invite_link.rstrip('/')
+    except Exception:
+        pass
+    for ch in FORCE_CHATS:
+        if not ch.get('id') and link and ch['link'].rstrip('/') == link:
+            ch['id'] = chat.id
+            _db('INSERT OR REPLACE INTO force_chats (link, chat_id) VALUES (?, ?)', (ch['link'], chat.id))
+            logger.info(f"Force-join chat id learned: {ch['title']} -> {chat.id}")
+    _member_cache.pop(update.user.id, None)
+    try:
+        await bot.send_message(update.user.id,
+            f"⏳ <b>Join request bhej di!</b>\n\n<b>{esc(chat.title or 'Chat')}</b> me aapki request admin ke paas hai. Approve hone ke baad /start dabao.",
+            parse_mode="HTML")
+    except Exception:
+        pass
+
+@dp.callback_query(F.data == "force_check")
+async def callback_force_check(callback: types.CallbackQuery):
+    _member_cache.pop(callback.from_user.id, None)
+    missing = await _missing_chats(callback.from_user.id)
+    if missing:
+        await callback.answer("⏳ Abhi bhi missing!", show_alert=True)
+        try:
+            await safe_edit(callback.message, force_join_text(missing), force_join_kb(missing), parse_mode="HTML")
+        except Exception:
+            pass
+        return
+    await callback.answer("✅ Verified!")
+    await safe_edit(callback.message, build_welcome_text(callback.from_user.id, callback.from_user.full_name),
+                    get_main_keyboard(callback.from_user.id), parse_mode="HTML")
 
 @dp.callback_query(F.data == "lock_bot")
 async def callback_lock_bot(callback: types.CallbackQuery):
@@ -1687,8 +2794,8 @@ async def callback_lock_bot(callback: types.CallbackQuery):
     bot_locked = not bot_locked
     status = "🔒 LOCKED" if bot_locked else "🔓 UNLOCKED"
     
+    await callback.message.edit_text(ADMIN_PANEL_TEXT, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
     await callback.answer(f"Bot is now {status}!", show_alert=True)
-    await callback_admin_panel(callback)
 
 @dp.callback_query(F.data == "broadcast")
 async def callback_broadcast(callback: types.CallbackQuery):
@@ -1770,7 +2877,7 @@ Clean old or unused files from the system.
 • Clean temp/log files
 
 <b>Command:</b>
-<code>/clean OPTION</code>
+<code>/clean</code> — 30 din se purani files delete karo
 
 ⚠️ This action cannot be undone!
 """
@@ -2003,16 +3110,15 @@ async def cmd_ban_user(message: types.Message):
             await message.answer("❌ Cannot ban an admin!")
             return
         
-        banned_users.add(ban_user_id)
-        
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('INSERT OR REPLACE INTO banned_users (user_id, banned_date, reason) VALUES (?, ?, ?)',
-                  (ban_user_id, datetime.now().isoformat(), reason))
-        conn.commit()
-        conn.close()
-        
-        await message.answer(f"🚫 User <code>{ban_user_id}</code> has been banned!\n\nReason: {reason}", parse_mode="HTML")
+        stopped = ban_user(ban_user_id, reason)
+
+        await message.answer(
+            f"🚫 User <code>{ban_user_id}</code> has been banned!\n\n"
+            f"Reason: {reason}\n"
+            f"🛑 Running scripts stopped: {stopped}\n\n"
+            f"Ab ye user koi command ya button use nahi kar sakta jab tak aap /unban na karein.",
+            parse_mode="HTML"
+        )
         
     except ValueError:
         await message.answer("❌ Invalid USER_ID!")
@@ -2038,13 +3144,7 @@ async def cmd_unban_user(message: types.Message):
             await message.answer(f"❌ User {unban_user_id} is not banned!")
             return
         
-        banned_users.remove(unban_user_id)
-        
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('DELETE FROM banned_users WHERE user_id = ?', (unban_user_id,))
-        conn.commit()
-        conn.close()
+        unban_user(unban_user_id)
         
         await message.answer(f"✅ User <code>{unban_user_id}</code> has been unbanned!", parse_mode="HTML")
         
@@ -2098,33 +3198,33 @@ async def cmd_broadcast(message: types.Message):
 @dp.message(Command("search"))
 async def cmd_search_files(message: types.Message):
     user_id = message.from_user.id
-    
+
     try:
         args = message.text.split(maxsplit=1)
         if len(args) < 2:
             await message.answer("Usage: /search filename")
             return
-        
+
         search_term = args[1].lower()
         user_file_list = user_files.get(user_id, [])
-        
+
         matches = [f for f in user_file_list if search_term in f[0].lower()]
-        
+
         if not matches:
-            await message.answer(f"🔍 No files found matching '<code>{search_term}</code>'", parse_mode="HTML")
+            await message.answer(f"🔍 No files found matching '<code>{esc(search_term)}</code>'", parse_mode="HTML")
             return
-        
+
         text = f"🔍 <b>Search Results ({len(matches)}):</b>\n\n"
-        
+
         for file_name, file_type in matches:
             icon = "🐍" if file_type == "py" else "🟨" if file_type == "js" else "📦"
-            text += f"{icon} <code>{file_name}</code>\n"
-        
+            text += f"{icon} <code>{esc(file_name)}</code>\n"
+
         await message.answer(text, parse_mode="HTML")
-        
+
     except Exception as e:
         logger.error(f"Search error: {e}")
-        await message.answer(f"❌ Error: {str(e)}")
+        await message.answer(f"❌ Error: {e}")
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
@@ -2138,7 +3238,7 @@ async def cmd_help(message: types.Message):
 1️⃣ <b>Upload Files:</b>
    • Click 'Upload File'
    • Send your .py, .js, or .zip file
-   • File will be saved automatically
+   • Admin approve karega (Yes/No) — phir Run kar paoge
 
 2️⃣ <b>Run Scripts:</b>
    • Go to 'My Files'
@@ -2176,44 +3276,98 @@ async def cmd_help(message: types.Message):
 @dp.message(Command("stats"))
 async def cmd_stats(message: types.Message):
     user_id = message.from_user.id
-    user_file_count = len(user_files.get(user_id, []))
-    user_fav_count = len(user_favorites.get(user_id, []))
-    is_premium = user_id in user_subscriptions and user_subscriptions[user_id]['expiry'] > datetime.now()
-    
-    text = f"""
-╔═══════════════════════╗
+    files = user_files.get(user_id, [])
+    pending = sum(1 for f in files if f[1] in ("py", "js") and approval_status(user_id, f[0]) == "pending")
+    rejected = sum(1 for f in files if f[1] in ("py", "js") and approval_status(user_id, f[0]) == "rejected")
+    running = sum(1 for k in list(bot_scripts) if k.startswith(f"{user_id}_") and _script_alive(k))
+
+    text = f"""╔═══════════════════════╗
     📊 <b>YOUR STATISTICS</b> 📊
 ╚═══════════════════════╝
 
 <b>👤 USER INFO:</b>
 
 🆔 User ID: <code>{user_id}</code>
-👤 Name: {message.from_user.full_name}
-📦 Files Uploaded: {user_file_count} (Unlimited ♾️)
-⭐ Favorites: {user_fav_count}
-💎 Account: Free 🆓 (Unlimited ♾️)
-🚀 Running: {sum(1 for k in bot_scripts if k.startswith(f"{user_id}_"))}
+👤 Name: {esc(message.from_user.full_name)}
+📦 Files Uploaded: {len(files)}
+⏳ Pending approval: {pending}
+❌ Rejected: {rejected}
+⭐ Favorites: {len(user_favorites.get(user_id, []))}
+🚀 Running: {running}
+
+━━━━━━━━━━━━━━━━━━━━
+{quota_bar(user_id)}
 
 ━━━━━━━━━━━━━━━━━━━━
 📈 <b>USAGE:</b>
 
 📤 Uploads: {bot_stats.get('total_uploads', 0)}
-📥 Downloads: {bot_stats.get('total_downloads', 0)}
 ▶️ Script Runs: {bot_stats.get('total_runs', 0)}
 
 {'✅ Bot Status: Active' if not bot_locked else '🔒 Bot: Maintenance'}
 """
-    
     if user_id in admin_ids:
-        text += f"\n━━━━━━━━━━━━━━━━━━━━\n👑 <b>ADMIN STATS:</b>\n"
+        text += "\n━━━━━━━━━━━━━━━━━━━━\n👑 <b>ADMIN STATS:</b>\n"
         text += f"👥 Total Users: {len(active_users)}\n"
-        text += f"📁 Total Files: {sum(len(files) for files in user_files.values())}\n"
-    
+        text += f"📁 Total Files: {sum(len(fs) for fs in user_files.values())}\n"
+
     back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
-    
     await message.answer(text, reply_markup=back_keyboard, parse_mode="HTML")
+
+@dp.message(Command("premium"))
+async def cmd_premium(message: types.Message):
+    await message.answer(
+        "🆓 <b>Sab kuch free hai!</b>\n\nKoi premium plan nahi — unlimited uploads aur saare features sabke liye free.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
+        ])
+    )
+
+@dp.message(Command("restart"))
+async def cmd_restart(message: types.Message):
+    if message.from_user.id != OWNER_ID:
+        await message.answer("❌ Owner only!")
+        return
+    await message.answer("🔄 Restarting bot...")
+    for k in list(bot_scripts):
+        _stop_script(k)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+@dp.message(Command("clean"))
+async def cmd_clean(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    removed = 0
+    cutoff = time.time() - 30 * 86400
+    for uid in list(user_files):
+        keep = []
+        for fname, ftype in list(user_files[uid]):
+            p = UPLOAD_BOTS_DIR / str(uid) / fname
+            try:
+                if p.exists() and p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    _db('DELETE FROM user_files WHERE user_id = ? AND file_name = ?', (uid, fname))
+                    approvals.pop((uid, fname), None)
+                    removed += 1
+                    continue
+            except Exception:
+                pass
+            keep.append((fname, ftype))
+        user_files[uid] = keep
+    await message.answer(f"🧹 Cleaned: {removed} files (30+ days old) removed.")
+
+@dp.message(Command("backup"))
+async def cmd_backup(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    await message.answer("💾 Backup ban raha hai...")
+    sent_to = await _send_backup()
+    await message.answer("✅ Backup bhej diya." if sent_to else "❌ Backup fail hua — logs check karo.")
 
 
 # ── WEBSITE: LANDING PAGE + ADMIN PANEL ──────────────
@@ -2226,7 +3380,7 @@ _BOT_USERNAME = None
 
 def _auth_ok(request):
     if not ADMIN_PASSWORD:
-        return True  # password set nahi hai to panel open rahega
+        return False  # password set nahi hai to panel band rahega
     h = request.headers.get('Authorization', '')
     if not h.startswith('Basic '):
         return False
@@ -2259,10 +3413,11 @@ def _collect():
     try:
         conn = sqlite3.connect(DATABASE_PATH)
         c = conn.cursor()
-        c.execute('SELECT user_id, join_date, last_active FROM active_users ORDER BY COALESCE(last_active, join_date) DESC LIMIT 300')
-        for uid, jd, la in c.fetchall():
-            users.append({'id': uid, 'joined': (jd or '-')[:16].replace('T', ' '), 'last': (la or '-')[:16].replace('T', ' '),
+        c.execute('SELECT user_id, join_date, last_active, full_name FROM active_users ORDER BY COALESCE(last_active, join_date) DESC LIMIT 300')
+        for uid, jd, la, nm in c.fetchall():
+            users.append({'id': uid, 'name': (nm or '')[:40], 'joined': (jd or '-')[:16].replace('T', ' '), 'last': (la or '-')[:16].replace('T', ' '),
                           'files': len(user_files.get(uid, [])), 'banned': uid in banned_users, 'admin': uid in admin_ids,
+                          'used': round(_cached_usage(uid) / 1048576, 2),
                           'sub': uid in user_subscriptions and user_subscriptions[uid]['expiry'] > now,
                           'running': sum(1 for r in running if r['owner'] == uid)})
         conn.close()
@@ -2298,7 +3453,13 @@ def _collect():
             'uploads': bot_stats.get('total_uploads', 0), 'downloads': bot_stats.get('total_downloads', 0),
             'runs': bot_stats.get('total_runs', 0), 'locked': bot_locked,
             'uptime': f"{up.days}d {up.seconds // 3600}h {(up.seconds % 3600) // 60}m",
-            'files_list': [{'owner': u, 'name': f[0], 'type': f[1], 'on': f'{u}_{f[0]}' in bot_scripts and bot_scripts[f'{u}_{f[0]}']['process'].poll() is None} for u, fl in user_files.items() for f in fl][:500], 'ram_mb': ram, 'cpu': psutil.cpu_percent(interval=None), 'running': running, 'users': users, 'types': types, 'top': top, **extra}
+            'files_list': [{'owner': u, 'name': f[0], 'type': f[1], 'on': _script_alive(_script_key(u, f[0]))} for u, fl in user_files.items() for f in fl][:500], 'ram_mb': ram, 'cpu': psutil.cpu_percent(interval=None), 'running': running, 'users': users, 'types': types, 'top': top,
+            'approvals': [{'id': r.get('id'), 'user': uid, 'file': fname,
+                           'type': fname.rsplit('.', 1)[-1].lower(),
+                           'status': r.get('status', ''), 'reason': r.get('reason', '')}
+                          for (uid, fname), r in sorted(approvals.items(),
+                              key=lambda kv: (kv[1].get('status') != 'pending', -(kv[1].get('id') or 0)))[:200]],
+            'whitelist': sorted(whitelist), 'quota_mb': USER_STORAGE_LIMIT // 1048576, **extra}
 
 def _stop_script(key):
     info = bot_scripts.get(key)
@@ -2315,6 +3476,11 @@ def _stop_script(key):
     except Exception:
         pass
     bot_scripts.pop(key, None)
+    try:
+        _db('DELETE FROM keep_running WHERE user_id = ? AND file_name = ?',
+            (info.get('script_owner_id'), info.get('file_name')))
+    except Exception:
+        pass
     return True
 
 def _db(sql, params=()):
@@ -2336,6 +3502,92 @@ async def _broadcast(text):
         await asyncio.sleep(0.06)
     logger.info(f"Broadcast finished: {sent} users")
 
+async def _send_backup(notify_chat=None):
+    """DB + uploads ka zip bana ke backup channel me bhejo."""
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    db_tmp = IROTECH_DIR / f'backup_{stamp}.db'
+    zip_path = IROTECH_DIR / f'backup_{stamp}.zip'
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        bconn = sqlite3.connect(db_tmp)
+        conn.backup(bconn)
+        bconn.close()
+        conn.close()
+
+        total = 0
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.write(db_tmp, 'bot_data.db')
+            total += db_tmp.stat().st_size
+            for p in UPLOAD_BOTS_DIR.rglob('*'):
+                if not p.is_file() or p.suffix.lower() == '.log':
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except Exception:
+                    continue
+                if total + sz > 45 * 1024 * 1024:
+                    break
+                zf.write(p, 'upload_bots/' + str(p.relative_to(UPLOAD_BOTS_DIR)))
+                total += sz
+
+        pending = sum(1 for r in approvals.values() if r.get('status') == 'pending')
+        caption = (f"💾 <b>Backup</b> · {datetime.now().strftime('%d %b %Y %I:%M %p')}\n"
+                   f"👥 Users: {len(active_users)} · 📁 Files: {sum(len(f) for f in user_files.values())} · "
+                   f"⏳ Pending: {pending}\n"
+                   f"📦 Size: {zip_path.stat().st_size / 1048576:.2f} MB")
+        sent_to = None
+        if BACKUP_CHANNEL_ID:
+            try:
+                await bot.send_document(BACKUP_CHANNEL_ID, FSInputFile(zip_path), caption=caption, parse_mode="HTML")
+                sent_to = BACKUP_CHANNEL_ID
+            except Exception as e:
+                logger.error(f"Backup send to channel failed: {e}")
+        if notify_chat:
+            try:
+                await bot.send_document(notify_chat, FSInputFile(zip_path), caption=caption, parse_mode="HTML")
+                sent_to = notify_chat
+            except Exception as e:
+                logger.error(f"Backup send failed: {e}")
+        return sent_to
+    except Exception as e:
+        logger.error(f"Backup error: {e}")
+        return None
+    finally:
+        for p in (db_tmp, zip_path):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+def _get_meta(k):
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        r = conn.execute('SELECT v FROM meta WHERE k = ?', (k,)).fetchone()
+        conn.close()
+        return r[0] if r else None
+    except Exception:
+        return None
+
+def _set_meta(k, v):
+    try:
+        _db('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', (k, str(v)))
+    except Exception:
+        pass
+
+async def _backup_loop():
+    """Har 24 ghante backup — restart pe timer reset nahi hota (last time DB me hai)."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            last = _get_meta('last_backup')
+            if not last or time.time() - float(last) >= 24 * 3600:
+                sent = await _send_backup()
+                if sent:
+                    _set_meta('last_backup', time.time())
+        except Exception as e:
+            logger.error(f"Backup loop error: {e}")
+        await asyncio.sleep(3600)
+
 async def panel_action(request):
     global bot_locked
     if not _auth_ok(request):
@@ -2349,21 +3601,34 @@ async def panel_action(request):
     except Exception:
         return web.json_response({'ok': False, 'msg': 'Invalid data'}, status=400)
 
-    if act in ('ban', 'unban', 'stop_user') and uid is None:
+    if act in ('ban', 'unban', 'stop_user', 'whitelist_add', 'whitelist_remove') and uid is None:
         return web.json_response({'ok': False, 'msg': 'User ID chahiye'})
+    if act in ('approve', 'reject'):
+        try:
+            aid = int(d['id'])
+        except Exception:
+            return web.json_response({'ok': False, 'msg': 'Invalid id'})
+        if act == 'approve':
+            res = await _approval_apply(aid, 'approved')
+            return web.json_response({'ok': bool(res), 'msg': f'{res[1]} approved' if res else 'Approval nahi mila'})
+        res = await _approval_apply(aid, 'rejected', (d.get('reason') or '').strip())
+        return web.json_response({'ok': bool(res), 'msg': f'{res[1]} rejected' if res else 'Approval nahi mila'})
+    if act == 'whitelist_add':
+        whitelist_add(uid)
+        return web.json_response({'ok': True, 'msg': f'{uid} whitelisted'})
+    if act == 'whitelist_remove':
+        whitelist_remove(uid)
+        return web.json_response({'ok': True, 'msg': f'{uid} removed from whitelist'})
+    if act == 'backup':
+        asyncio.create_task(_send_backup())
+        return web.json_response({'ok': True, 'msg': 'Backup shuru — channel me jayega'})
     if act == 'ban':
         if uid in admin_ids:
             return web.json_response({'ok': False, 'msg': 'Admin ko ban nahi kar sakte'})
-        banned_users.add(uid)
-        _db('INSERT OR REPLACE INTO banned_users (user_id, banned_date, reason) VALUES (?, ?, ?)',
-            (uid, datetime.now().isoformat(), 'Banned from web panel'))
-        for r in _running_list():
-            if r['owner'] == uid:
-                _stop_script(r['key'])
-        return web.json_response({'ok': True, 'msg': f'{uid} banned'})
+        n = ban_user(uid, 'Banned from web panel')
+        return web.json_response({'ok': True, 'msg': f'{uid} banned, {n} script(s) stopped'})
     if act == 'unban':
-        banned_users.discard(uid)
-        _db('DELETE FROM banned_users WHERE user_id = ?', (uid,))
+        unban_user(uid)
         return web.json_response({'ok': True, 'msg': f'{uid} unbanned'})
     if act == 'stop_user':
         n = sum(1 for r in _running_list() if r['owner'] == uid and _stop_script(r['key']))
@@ -2390,7 +3655,7 @@ async def panel_api(request):
     return web.json_response(_collect())
 
 ADMIN_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Genius HostBot - Dashboard</title><style>
+<title>Techno Telex - Dashboard</title><style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#0b0f17;color:#e6edf3;display:flex;min-height:100vh}
 #side{width:220px;background:#111826;border-right:1px solid #1f2a3d;padding:16px 10px;position:fixed;top:0;bottom:0;left:0;z-index:20;transition:.2s}
 .logo{font-weight:800;font-size:17px;padding:4px 10px 16px}.logo span{color:#58a6ff}
@@ -2416,12 +3681,13 @@ input,textarea{background:#0b0f17;color:#e6edf3;border:1px solid #30363d;border-
 #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);padding:10px 18px;border-radius:8px;display:none;font-size:13px;z-index:99}
 @media(max-width:760px){#side{left:-230px}#side.open{left:0}#main{margin-left:0}#top{display:flex}}
 </style></head><body>
-<div id="side"><div class="logo">🚀 Genius <span>HostBot</span></div>
+<div id="side"><div class="logo">🚀 Techno <span>Telex</span></div>
 <button class="nav on" data-p="over">📊 Overview</button><button class="nav" data-p="bots">🤖 Running Bots</button>
 <button class="nav" data-p="files">📁 All Files</button><button class="nav" data-p="users">👥 Users</button>
+<button class="nav" data-p="appr">⏳ Approvals</button><button class="nav" data-p="wl">✅ Whitelist</button>
 <button class="nav" data-p="cast">📢 Broadcast</button><button class="nav" data-p="set">⚙️ Settings</button>
-<a class="nav" href="/" style="text-decoration:none">🌐 Website</a><div class="side-foot">Developed by Aditya</div></div>
-<div id="main"><div id="top"><button class="a b" onclick="$('side').classList.toggle('open')">☰ Menu</button><b>Genius HostBot</b></div>
+<a class="nav" href="/" style="text-decoration:none">🌐 Website</a><div class="side-foot">Owner @techno_telex</div></div>
+<div id="main"><div id="top"><button class="a b" onclick="$('side').classList.toggle('open')">☰ Menu</button><b>Techno Telex</b></div>
 <h2 id="ttl"></h2><div class="sub" id="st"></div><div id="view"></div></div><div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let D=null,P='over',Q='';
@@ -2430,8 +3696,8 @@ function toast(m,ok=true){const t=$('toast');t.textContent=m;t.style.background=
 async function act(b){try{const r=await fetch('/admin/action',{method:'POST',headers:{'Content-Type':'application/json','X-Panel':'1'},body:JSON.stringify(b)});const j=await r.json();toast(j.msg||'Done',j.ok);load()}catch(e){toast('Error',false)}}
 document.querySelectorAll('button.nav').forEach(b=>b.onclick=()=>{P=b.dataset.p;document.querySelectorAll('button.nav').forEach(x=>x.classList.toggle('on',x==b));$('side').classList.remove('open');render()});
 const card=(l,n)=>`<div class="card"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`;
-function bots(){return `<div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Start</th><th></th></tr>`+(D.running.map(r=>`<tr><td>${r.owner}</td><td>${esc(r.file)}</td><td>${esc(r.type)}</td><td>${esc(r.since)}</td><td><button class="a r" onclick='act({action:"stop_script",key:${JSON.stringify(r.key)}})'>Stop</button></td></tr>`).join('')||'<tr><td colspan=5>Koi bot nahi chal raha</td></tr>')+`</table></div>`}
-function render(){if(!D)return;const T={over:'Overview',bots:'Running Bots',files:'All Files',users:'Users',cast:'Broadcast',set:'Settings'};$('ttl').textContent=T[P];
+function bots(){return `<div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Start</th><th></th></tr>`+(D.running.map(r=>`<tr><td>${r.owner}</td><td>${esc(r.file)}</td><td>${esc(r.type)}</td><td>${esc(r.since)}</td><td><button class="a r" onclick='act({action:"stop_script",key:${JSON.stringify(r.key).replace(/'/g,"&#39;")}})'>Stop</button></td></tr>`).join('')||'<tr><td colspan=5>Koi bot nahi chal raha</td></tr>')+`</table></div>`}
+function render(){if(!D)return;const T={over:'Overview',bots:'Running Bots',files:'All Files',users:'Users',appr:'Approvals',wl:'Whitelist',cast:'Broadcast',set:'Settings'};$('ttl').textContent=T[P];
 $('st').textContent=(D.locked?'🔒 Maintenance mode':'✅ Bot active')+' • uptime '+D.uptime+' • auto-refresh 15s';let h='';
 if(P=='over'){const mx=Math.max(1,...D.joins7.map(x=>x[1])),tt=Math.max(1,...Object.values(D.types));
 h=`<div class="grid">${card('👥 Total Members',D.total_users)}${card('🆕 New today',D.new_today)}${card('🔥 Active 24h',D.active24)}${card('🟢 Bots running',D.running_now)}${card('📁 Files',D.total_files)}${card('🚫 Banned',D.banned)}${card('👑 Admins',D.admins)}${card('📤 Uploads',D.uploads)}${card('📥 Downloads',D.downloads)}${card('▶️ Script runs',D.runs)}${card('🧠 RAM MB',D.ram_mb)}${card('⚙️ CPU %',D.cpu)}</div>
@@ -2440,12 +3706,16 @@ h=`<div class="grid">${card('👥 Total Members',D.total_users)}${card('🆕 New
 <b style="display:block;margin-top:14px">🏆 Top users (files)</b>${D.top.map(t=>`<div class="hb"><span>${t[0]}</span><div><div style="width:${t[1]/Math.max(1,D.top[0][1])*100}%"></div></div><em>${t[1]}</em></div>`).join('')||'<p class="sub">-</p>'}</div></div>
 <h3>🤖 Abhi chal rahe bots</h3>`+bots()}
 if(P=='bots')h=bots();
+if(P=='appr')h=`<div class="box wrap"><table><tr><th>#</th><th>User</th><th>File</th><th>Status</th><th></th></tr>`+(D.approvals.map(a=>`<tr><td>${a.id}</td><td>${a.user}</td><td>${esc(a.file)}</td><td><span class="tag ${a.status=='approved'?'t-on':'t-off'}">${esc(a.status)}</span>${a.reason?' · '+esc(a.reason):''}</td><td>${a.status=='pending'?`<button class="a g" onclick="act({action:'approve',id:${a.id}})">✅ Yes</button> <button class="a r" onclick="rej(${a.id})">❌ No</button>`:''}</td></tr>`).join('')||'<tr><td colspan=5>Koi approval nahi</td></tr>')+`</table></div>`;
+if(P=='wl')h=`<div class="box"><b>✅ Whitelist — bina approval upload</b><div class="row" style="margin-top:10px"><input id="wid" placeholder="User ID" inputmode="numeric"><button class="a g" onclick="wl()">➕ Add</button></div></div><div class="box wrap"><table><tr><th>User ID</th><th></th></tr>`+(D.whitelist.map(w=>`<tr><td>${w}</td><td><button class="a r" onclick="act({action:'whitelist_remove',user_id:${w}})">Remove</button></td></tr>`).join('')||'<tr><td colspan=2>Koi whitelisted user nahi</td></tr>')+`</table></div>`;
 if(P=='files')h=`<input placeholder="🔍 File ya user ID search..." value="${esc(Q)}" oninput="Q=this.value;render()" style="margin-bottom:10px"><div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Status</th></tr>`+(D.files_list.filter(f=>(f.name+f.owner).toLowerCase().includes(Q.toLowerCase())).map(f=>`<tr><td>${f.owner}</td><td>${esc(f.name)}</td><td>${esc(f.type)}</td><td><span class="tag ${f.on?'t-on':'t-off'}">${f.on?'Running':'Stopped'}</span></td></tr>`).join('')||'<tr><td colspan=4>Koi file nahi</td></tr>')+`</table></div>`;
-if(P=='users')h=`<input placeholder="🔍 User ID search..." value="${esc(Q)}" oninput="Q=this.value;render()" style="margin-bottom:10px"><div class="box wrap"><table><tr><th>User ID</th><th>Joined</th><th>Last active</th><th>Files</th><th>Run</th><th>Tags</th><th></th></tr>`+(D.users.filter(u=>String(u.id).includes(Q)).map(u=>`<tr><td>${u.id}</td><td>${esc(u.joined)}</td><td>${esc(u.last)}</td><td>${u.files}</td><td>${u.running}</td><td>${u.banned?'🚫':''}${u.admin?'👑':''}</td><td>${u.banned?`<button class="a g" onclick="act({action:'unban',user_id:${u.id}})">Unban</button>`:`<button class="a r" onclick="act({action:'ban',user_id:${u.id}})">Ban</button>`} <button class="a" onclick="act({action:'stop_user',user_id:${u.id}})">Stop bots</button></td></tr>`).join('')||'<tr><td colspan=7>Koi user nahi</td></tr>')+`</table></div>`;
+if(P=='users')h=`<input placeholder="🔍 User ID search..." value="${esc(Q)}" oninput="Q=this.value;render()" style="margin-bottom:10px"><div class="box wrap"><table><tr><th>User ID</th><th>Name</th><th>Joined</th><th>Last active</th><th>Files</th><th>MB</th><th>Run</th><th>Tags</th><th></th></tr>`+(D.users.filter(u=>String(u.id).includes(Q)).map(u=>`<tr><td>${u.id}</td><td>${esc(u.name||'')}</td><td>${esc(u.joined)}</td><td>${esc(u.last)}</td><td>${u.files}</td><td>${u.used||0}</td><td>${u.running}</td><td>${u.banned?'🚫':''}${u.admin?'👑':''}${D.whitelist.includes(u.id)?'✅':''}</td><td>${u.banned?`<button class="a g" onclick="act({action:'unban',user_id:${u.id}})">Unban</button>`:`<button class="a r" onclick="act({action:'ban',user_id:${u.id}})">Ban</button>`} <button class="a" onclick="act({action:'stop_user',user_id:${u.id}})">Stop bots</button></td></tr>`).join('')||'<tr><td colspan=9>Koi user nahi</td></tr>')+`</table></div>`;
 if(P=='cast')h=`<div class="box"><b>📢 Saare users ko message</b><textarea id="bc" rows="5" placeholder="Message likho..." style="margin:10px 0"></textarea><button class="a b" onclick="cast()">Send to all users</button></div>`;
-if(P=='set')h=`<div class="box"><b>Bot control</b><div class="row" style="margin-top:10px"><button class="a b" onclick="act({action:'lock'})">🔒 Lock / Unlock bot</button><button class="a r" onclick="if(confirm('Saare bots stop karein?'))act({action:'stop_all'})">🛑 Stop ALL bots</button></div></div><div class="box"><b>Manual ban / unban</b><div class="row" style="margin-top:10px"><input id="uid" placeholder="User ID" inputmode="numeric"><button class="a r" onclick="m('ban')">Ban</button><button class="a g" onclick="m('unban')">Unban</button></div></div>`;
+if(P=='set')h=`<div class="box"><b>Bot control</b><div class="row" style="margin-top:10px"><button class="a b" onclick="act({action:'lock'})">🔒 Lock / Unlock bot</button><button class="a r" onclick="if(confirm('Saare bots stop karein?'))act({action:'stop_all'})">🛑 Stop ALL bots</button></div></div><div class="box"><b>💾 Backup</b><div class="row" style="margin-top:10px"><button class="a b" onclick="act({action:'backup'})">💾 Backup now (channel)</button></div></div><div class="box"><b>Manual ban / unban</b><div class="row" style="margin-top:10px"><input id="uid" placeholder="User ID" inputmode="numeric"><button class="a r" onclick="m('ban')">Ban</button><button class="a g" onclick="m('unban')">Unban</button></div></div>`;
 $('view').innerHTML=h;const i=document.querySelector('#view input[oninput]');if(i&&Q){i.focus();i.setSelectionRange(Q.length,Q.length)}}
 function m(a){const u=$('uid').value.trim();if(!u)return toast('User ID daalo',false);act({action:a,user_id:u})}
+function rej(id){const r=prompt('Reject reason (optional):');if(r===null)return;act({action:'reject',id:id,reason:r})}
+function wl(){const u=$('wid').value.trim();if(!u)return toast('User ID daalo',false);act({action:'whitelist_add',user_id:u})}
 function cast(){const t=$('bc').value.trim();if(!t)return toast('Message likho',false);if(confirm('Sabko bhejein?')){act({action:'broadcast',text:t});$('bc').value=''}}
 async function load(){try{D=await (await fetch('/admin/api')).json();const a=document.activeElement;if(a&&(a.tagName=='TEXTAREA'||a.id=='uid'))return;render()}catch(e){$('st').textContent='Load error'}}
 load();setInterval(load,15000);
@@ -2457,7 +3727,7 @@ async def admin_page(request):
     return web.Response(text=ADMIN_HTML, content_type='text/html')
 
 LANDING_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Genius HostBot - Free Telegram Bot Hosting</title><meta name="description" content="Python aur Node.js bots ko Telegram se free mein host karo. Unlimited uploads, koi premium nahi.">
+<title>Techno Telex - Free Telegram Bot Hosting</title><meta name="description" content="Python aur Node.js bots ko Telegram se free mein host karo. Unlimited uploads, koi premium nahi.">
 <style>
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:system-ui,sans-serif;background:#070b12;color:#e6edf3;line-height:1.55}
 nav{display:flex;justify-content:space-between;align-items:center;padding:14px 22px;position:sticky;top:0;background:#070b12ee;backdrop-filter:blur(8px);border-bottom:1px solid #151d2c;z-index:5}
@@ -2474,7 +3744,7 @@ details{background:#0f1624;border:1px solid #1f2a3d;border-radius:12px;padding:1
 .cta{text-align:center;background:linear-gradient(135deg,#12315f,#0f1624);border-radius:18px;padding:34px 20px}
 footer{text-align:center;color:#6b7785;padding:28px 10px;font-size:13px;border-top:1px solid #151d2c}footer a{color:#58a6ff;text-decoration:none;margin:0 6px}
 </style></head><body>
-<nav><b>🚀 Genius <span>HostBot</span></b><div><a href="#features">Features</a><a href="#how">How it works</a><a href="#faq">FAQ</a></div></nav>
+<nav><b>🚀 Techno <span>Telex</span></b><div><a href="#features">Features</a><a href="#how">How it works</a><a href="#faq">FAQ</a></div></nav>
 <div class="hero"><div class="badge">🆓 100% Free &bull; Unlimited Uploads</div>
 <h1>Apne Bots ko <span>24/7</span> Host Karo<br>Seedha Telegram Se</h1>
 <p>Python (.py), Node.js (.js) ya ZIP file bhejo, dependencies khud install hongi aur bot chalu. Koi premium plan nahi, koi limit nahi.</p>
@@ -2494,9 +3764,9 @@ footer{text-align:center;color:#6b7785;padding:28px 10px;font-size:13px;border-t
 <section id="faq"><h2>FAQ</h2>
 <details><summary>Kya ye sach mein free hai?</summary><p>Haan, koi premium plan ya upload limit nahi hai.</p></details>
 <details><summary>Kaunsi files chalti hain?</summary><p>Python (.py), Node.js (.js) aur ZIP projects.</p></details>
-<details><summary>Problem aaye to?</summary><p>Telegram pe owner @Hackerwibes2 se contact karo.</p></details></section>
+<details><summary>Problem aaye to?</summary><p>Telegram pe owner @techno_telex se contact karo.</p></details></section>
 <section><div class="cta"><h2 style="margin-bottom:8px">Ready to host? 🚀</h2><p style="color:#9aa7b5;margin:0 0 16px">Abhi Telegram pe bot kholo.</p><a class="btn p" href="__BOTLINK__">Open Bot</a></div></section>
-<footer>Developed by <b>Aditya (Genius Hacker)</b><br><a href="__YT__">YouTube</a>&bull;<a href="__CHANNEL__">Telegram Channel</a>&bull;<a href="https://t.me/__OWNER__">Contact</a></footer></body></html>"""
+<footer>Owner <b>Techno Telex</b><br><a href="__YT__">Support</a>&bull;<a href="__CHANNEL__">Telegram Channel</a>&bull;<a href="https://t.me/__OWNER__">Contact</a></footer></body></html>"""
 
 async def landing_page(request):
     global _BOT_USERNAME
@@ -2507,7 +3777,7 @@ async def landing_page(request):
             _BOT_USERNAME = ''
     ch = UPDATE_CHANNEL if UPDATE_CHANNEL.startswith('http') else 'https://t.me/' + UPDATE_CHANNEL.lstrip('@')
     page = (LANDING_HTML.replace('__BOTLINK__', f'https://t.me/{_BOT_USERNAME}' if _BOT_USERNAME else ch)
-            .replace('__CHANNEL__', html_lib.escape(ch)).replace('__YT__', html_lib.escape(YOUTUBE_CHANNEL))
+            .replace('__CHANNEL__', html_lib.escape(ch)).replace('__YT__', html_lib.escape(SUPPORT_LINK))
             .replace('__OWNER__', html_lib.escape(YOUR_USERNAME.lstrip('@')))
             .replace('__USERS__', str(len(active_users))).replace('__RUNNING__', str(len(_running_list())))
             .replace('__FILES__', str(sum(len(f) for f in user_files.values()))))
@@ -2547,12 +3817,79 @@ async def web_server():
     await site.start()
     logger.info(f"🌐 Web server started on port {port}")
 
+async def _prune_scripts():
+    while True:
+        try:
+            for k in list(bot_scripts):
+                _script_alive(k)
+
+            # purani pending approvals expire karo
+            now = datetime.now()
+            for (uid, fname), rec in list(approvals.items()):
+                if rec.get('status') != 'pending' or not rec.get('created'):
+                    continue
+                try:
+                    if now - datetime.fromisoformat(rec['created']) > timedelta(days=APPROVAL_EXPIRY_DAYS):
+                        approval_decide(rec['id'], 'rejected',
+                                        f'Expired — {APPROVAL_EXPIRY_DAYS} din me approve nahi hua')
+                        try:
+                            await bot.send_message(uid,
+                                f"⌛ <b>Approval expired</b>\n\n📄 <code>{esc(fname)}</code> "
+                                f"{APPROVAL_EXPIRY_DAYS} din tak pending rahi, isliye reject kar di gayi. "
+                                f"Dobara upload karo.", parse_mode="HTML")
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            # purani cache entries hatao
+            t = time.time()
+            for u, (ts, _m) in list(_member_cache.items()):
+                if t - ts > 3600:
+                    _member_cache.pop(u, None)
+            for u, (ts, _v) in list(_usage_cache.items()):
+                if t - ts > 600:
+                    _usage_cache.pop(u, None)
+        except Exception:
+            pass
+        await asyncio.sleep(60)
+
+async def _restore_scripts():
+    """Bot restart ke baad jo scripts chal rahi thi unhe wapas start karo."""
+    await asyncio.sleep(3)
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        rows = conn.execute('SELECT user_id, file_name FROM keep_running').fetchall()
+        conn.close()
+    except Exception:
+        return
+    for uid, fname in rows:
+        try:
+            p = UPLOAD_BOTS_DIR / str(uid) / fname
+            if not p.exists() or approval_status(uid, fname) != 'approved':
+                _db('DELETE FROM keep_running WHERE user_id = ? AND file_name = ?', (uid, fname))
+                continue
+            key = _spawn_script(uid, fname, pre_log='[RESTART] Bot restart ke baad script wapas start ki gayi\n')
+            if key:
+                logger.info(f"Restored script {fname} for user {uid}")
+                try:
+                    await bot.send_message(uid,
+                        f"🔄 Bot restart hua tha — aapki script <code>{esc(fname)}</code> phir se start kar di gayi hai.",
+                        parse_mode="HTML")
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning(f"Restore failed for {uid}/{fname}: {e}")
+
 async def main():
     logger.info("🚀 Starting Advanced File Host Bot...")
-    
+
     asyncio.create_task(web_server())
     asyncio.create_task(keep_alive())
-    
+    asyncio.create_task(_prune_scripts())
+    asyncio.create_task(_backup_loop())
+    asyncio.create_task(_restore_scripts())
+
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
