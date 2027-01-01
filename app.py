@@ -74,9 +74,8 @@ APPROVAL_EXPIRY_DAYS = 7      # itne din me decide na ho to approval expire
 # "id": 0 = abhi pata nahi. Pehli join request aate hi bot khud chat id bhar deta hai.
 # Aap chahe to numeric chat id khud daal sakte ho, jaise -1001234567890.
 FORCE_CHATS = [
-    {"link": "https://t.me/+TTC6I2-zySMxYTNl", "id": -1004350220358, "title": "Chat 1"},
-    {"link": "https://t.me/+3c4_n-d9wRczZjI1", "id": -1004369728463, "title": "Chat 2"},
-    {"link": "https://t.me/+6AmLTvOy5awyNWVl", "id": -1004305138578, "title": "Chat 3"},
+    {"link": "https://t.me/+3c4_n-d9wRczZjI1", "id": -1004350220358, "title": "Chat 1"},
+    {"link": "https://t.me/+6AmLTvOy5awyNWVl", "id": -1004305138578, "title": "Chat 2"},
 ]
 whitelist = set()       # in users ko upload approval nahi chahiye
 _member_cache = {}      # user_id -> (timestamp, missing chats)
