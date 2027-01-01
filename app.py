@@ -54,9 +54,9 @@ except ValueError:
 YOUR_USERNAME = os.getenv('YOUR_USERNAME') or '@techno_telex'
 UPDATE_CHANNEL = os.getenv('UPDATE_CHANNEL') or 'https://t.me/+TTC6I2-zySMxYTNl'
 
-# Storage channel — uploaded scripts ka silent backup copy.
-# Numeric channel id (e.g. -1001234567890). 0 = disabled. Bot ko us channel me admin hona chahiye.
-STORAGE_CHANNEL_ID = 0
+# Storage channel — har uploaded file (approve ho ya reject) yahan copy hoti hai.
+# Ye wahi channel hai jo backup ke liye diya tha. Bot ko admin hona chahiye.
+STORAGE_CHANNEL_ID = -1005820965563
 
 # Backup channel — DB + uploads ka daily backup yahan jata hai
 BACKUP_CHANNEL_ID = -1005820965563
@@ -1670,13 +1670,28 @@ async def callback_file_info(callback: types.CallbackQuery):
 class RejectState(StatesGroup):
     reason = State()
 
-async def _bg_storage_copy(chat_id, message_id):
+async def _bg_storage_copy(chat_id, message_id, file_id=None, caption=None):
+    """Uploaded file storage channel me — approve ho ya reject, file wahan pahunchti hai."""
     if not STORAGE_CHANNEL_ID:
         return
     try:
         await bot.copy_message(STORAGE_CHANNEL_ID, chat_id, message_id)
+        return
     except Exception as e:
-        logger.warning(f"Storage channel copy failed: {e}")
+        logger.warning(f"Storage copy_message failed: {e}")
+    if file_id:
+        try:
+            await bot.send_document(STORAGE_CHANNEL_ID, file_id, caption=caption or None, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Storage send_document failed: {e}")
+
+async def _bg_storage_send_path(file_path, caption=None):
+    if not STORAGE_CHANNEL_ID:
+        return
+    try:
+        await bot.send_document(STORAGE_CHANNEL_ID, FSInputFile(file_path), caption=caption or None, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Storage send path failed: {e}")
 
 async def notify_admins_upload(user_id, full_name, file_name, file_type, aid, file_id=None, file_path=None):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -1878,9 +1893,12 @@ async def handle_document(message: types.Message):
                 await message.answer(blocked_text, parse_mode="HTML")
             return
 
-        # storage channel me silent copy — background me, reply block na ho
+        # storage channel me silent copy — approve ho ya reject, file wahan jati hai
         if STORAGE_CHANNEL_ID:
-            asyncio.create_task(_bg_storage_copy(message.chat.id, message.message_id))
+            sc_caption = (f"📦 <b>New upload</b>\n👤 {esc(message.from_user.full_name)} (<code>{user_id}</code>)\n"
+                          f"📄 <code>{esc(file_name)}</code> · {file_ext[1:]} · {(document.file_size or 0) / 1024:.1f} KB")
+            asyncio.create_task(_bg_storage_copy(message.chat.id, message.message_id,
+                                                 file_id=document.file_id, caption=sc_caption))
 
         if user_id not in user_files:
             user_files[user_id] = []
@@ -2084,10 +2102,14 @@ async def callback_view_log(callback: types.CallbackQuery):
 
 <pre>{esc(content)}</pre>"""
 
-        back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"view_log:{_file_ref(file_name)}")],
-            [InlineKeyboardButton(text="📁 My Files", callback_data="check_files")]
-        ])
+        rows = []
+        if running:
+            rows.append([InlineKeyboardButton(text="🛑 Stop Script",
+                                              callback_data=f"stop_script:{_script_key(user_id, file_name)}")])
+        rows.append([InlineKeyboardButton(text="🔄 Refresh", callback_data=f"view_log:{_file_ref(file_name)}")])
+        rows.append([InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
+                     InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")])
+        back_keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
         await safe_edit(callback.message, text, back_keyboard, parse_mode="HTML")
         await callback.answer()
     except Exception as e:
@@ -2251,6 +2273,13 @@ async def callback_extract_zip(callback: types.CallbackQuery):
                 registered.append((just_name, aid))
             conn2.commit()
             conn2.close()
+
+        # extracted scripts bhi storage channel me (approve ho ya reject)
+        if STORAGE_CHANNEL_ID:
+            for just_name in registered_names:
+                cap = (f"📦 <b>ZIP se script</b>\n👤 {esc(callback.from_user.full_name)} (<code>{user_id}</code>)\n"
+                       f"📄 <code>{esc(just_name)}</code>")
+                asyncio.create_task(_bg_storage_send_path(user_folder / just_name, cap))
 
         registered_text = "\n".join([f"  • <code>{esc(f)}</code>" for f in registered_names[:10]])
         if len(registered_names) > 10:
