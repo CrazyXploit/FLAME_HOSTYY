@@ -58,8 +58,9 @@ UPDATE_CHANNEL = os.getenv('UPDATE_CHANNEL') or 'https://t.me/+TTC6I2-zySMxYTNl'
 # Ye wahi channel hai jo backup ke liye diya tha. Bot ko admin hona chahiye.
 STORAGE_CHANNEL_ID = -1005820965563
 
-# Backup channel — DB + uploads ka daily backup yahan jata hai
+# Backup channel — DB + uploads ka backup yahan jata hai (latest backup pin rehta hai)
 BACKUP_CHANNEL_ID = -1005820965563
+BACKUP_INTERVAL_HOURS = 6     # kitne ghante me backup
 
 # Har user ka total storage quota (saari files mila ke)
 USER_STORAGE_LIMIT = 5 * 1024 * 1024  # 5 MB
@@ -803,6 +804,11 @@ async def _approval_apply(aid, status, reason=''):
         logger.warning(f"Approval notify failed for {user_id}: {e}")
     return rec
 
+def _running_keys(user_id):
+    """User ki abhi chal rahi scripts ke keys."""
+    return [k for k in list(bot_scripts)
+            if bot_scripts[k].get('script_owner_id') == user_id and _script_alive(k)]
+
 def get_main_keyboard(user_id):
     rows = [
         [InlineKeyboardButton(text="📢 Updates Channel", url=UPDATE_CHANNEL)],
@@ -814,6 +820,9 @@ def get_main_keyboard(user_id):
          InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
         [InlineKeyboardButton(text="ℹ️ Help", callback_data="help_info")],
     ]
+    running = _running_keys(user_id)
+    if running:
+        rows.append([InlineKeyboardButton(text=f"🛑 Stop running ({len(running)})", callback_data="stop_mine")])
     if user_id in admin_ids:
         rows.append([InlineKeyboardButton(text="👑 Admin Panel", callback_data="admin_panel")])
     rows.append([InlineKeyboardButton(text="💬 Contact", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")])
@@ -913,6 +922,23 @@ Use buttons below to navigate 👇
     await safe_edit(callback.message, welcome_text, get_main_keyboard(user_id), parse_mode="HTML")
     await callback.answer()
 
+@dp.callback_query(F.data == "stop_mine")
+async def callback_stop_mine(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    n = stop_user_scripts(user_id)
+    await callback.answer(f"🛑 {n} script(s) stopped" if n else "Koi script nahi chal rahi")
+    welcome_text = f"""╔═══════════════════════╗
+    🏠 <b>MAIN MENU</b> 🏠
+╚═══════════════════════╝
+
+👤 <b>User:</b> {esc(callback.from_user.full_name)}
+🆔 <b>ID:</b> <code>{user_id}</code>
+📦 <b>Files:</b> {len(user_files.get(user_id, []))}
+
+Use buttons below to navigate 👇
+"""
+    await safe_edit(callback.message, welcome_text, get_main_keyboard(user_id), parse_mode="HTML")
+
 @dp.callback_query(F.data == "upload_file")
 async def callback_upload_file(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -981,17 +1007,22 @@ Upload your first file to get started! 🚀
 {quota_bar(user_id)}
 """
     buttons = []
+    running_keys = set(_running_keys(user_id))
     for i, (file_name, file_type) in enumerate(files, 1):
         icon = "🐍" if file_type == "py" else "🟨" if file_type == "js" else "📦"
         st = approval_status(user_id, file_name) if file_type in ("py", "js") else "approved"
         mark = "⏳" if st == "pending" else ("❌" if st == "rejected" else "✅")
-        text += f"{i}. {mark} {icon} <code>{esc(file_name)}</code>\n"
+        rkey = _script_key(user_id, file_name)
+        run_dot = " 🟢" if rkey in running_keys else ""
+        text += f"{i}. {mark} {icon} <code>{esc(file_name)}</code>{run_dot}\n"
 
         ref = _file_ref(file_name)
         star = "⭐" if file_name in user_favorites.get(user_id, []) else "☆"
 
         if file_type == "zip":
             first = InlineKeyboardButton(text=f"📦 Extract {file_name[:14]}", callback_data=f"extract_zip:{ref}")
+        elif st == "approved" and rkey in running_keys:
+            first = InlineKeyboardButton(text=f"🛑 Stop {file_name[:14]}", callback_data=f"stop_script:{rkey}")
         elif st == "approved":
             first = InlineKeyboardButton(text=f"▶️ Run {file_name[:14]}", callback_data=f"run_script:{ref}")
         elif st == "pending":
@@ -1639,6 +1670,10 @@ async def callback_file_info(callback: types.CallbackQuery):
     status_line = {"approved": "✅ Approved", "pending": "⏳ Approval pending", "rejected": "❌ Rejected"}.get(st, st)
     if st == "rejected" and rec.get('reason'):
         status_line += f" — {esc(rec['reason'])}"
+    rkey = _script_key(user_id, file_name)
+    is_running = rkey in set(_running_keys(user_id))
+    if is_running:
+        status_line += " · 🟢 Running"
 
     text = f"""╔═══════════════════════╗
     ℹ️ <b>FILE INFO</b> ℹ️
@@ -1653,7 +1688,10 @@ async def callback_file_info(callback: types.CallbackQuery):
 """
     row1 = []
     if file_ext.lower() in ('.py', '.js') and st == 'approved':
-        row1.append(InlineKeyboardButton(text="▶️ Run", callback_data=f"run_script:{ref}"))
+        if is_running:
+            row1.append(InlineKeyboardButton(text="🛑 Stop", callback_data=f"stop_script:{rkey}"))
+        else:
+            row1.append(InlineKeyboardButton(text="▶️ Run", callback_data=f"run_script:{ref}"))
     if file_ext.lower() == '.zip':
         row1.append(InlineKeyboardButton(text="📦 Extract", callback_data=f"extract_zip:{ref}"))
     row1.append(InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{ref}"))
@@ -3521,6 +3559,20 @@ async def cmd_backup(message: types.Message):
     sent_to = await _send_backup()
     await message.answer("✅ Backup bhej diya." if sent_to else "❌ Backup fail hua — logs check karo.")
 
+@dp.message(Command("restore"))
+async def cmd_restore(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        await message.answer("❌ Permission denied!")
+        return
+    await message.answer("🔄 Backup channel se restore kar raha hoon...")
+    ok = await _restore_from_backup(force=True)
+    if ok:
+        await message.answer(
+            f"✅ Restore ho gaya — 👥 {len(active_users)} users, "
+            f"📁 {sum(len(f) for f in user_files.values())} files.")
+    else:
+        await message.answer("❌ Restore fail — pinned backup message ya bot admin rights check karo.")
+
 
 # ── WEBSITE: LANDING PAGE + ADMIN PANEL ──────────────
 import base64
@@ -3690,8 +3742,13 @@ async def _send_backup(notify_chat=None):
         sent_to = None
         if BACKUP_CHANNEL_ID:
             try:
-                await bot.send_document(BACKUP_CHANNEL_ID, FSInputFile(zip_path), caption=caption, parse_mode="HTML")
+                sent_msg = await bot.send_document(BACKUP_CHANNEL_ID, FSInputFile(zip_path), caption=caption, parse_mode="HTML")
                 sent_to = BACKUP_CHANNEL_ID
+                # latest backup ko pin karo — naya deploy khali DB ke saath isi ko dhundh ke restore karta hai
+                try:
+                    await bot.pin_chat_message(BACKUP_CHANNEL_ID, sent_msg.message_id, disable_notification=True)
+                except Exception as e:
+                    logger.warning(f"Backup pin failed: {e}")
             except Exception as e:
                 logger.error(f"Backup send to channel failed: {e}")
         if notify_chat:
@@ -3727,18 +3784,85 @@ def _set_meta(k, v):
         pass
 
 async def _backup_loop():
-    """Har 24 ghante backup — restart pe timer reset nahi hota (last time DB me hai)."""
+    """Har BACKUP_INTERVAL_HOURS backup — restart pe timer reset nahi hota (last time DB me hai)."""
     await asyncio.sleep(120)
     while True:
         try:
             last = _get_meta('last_backup')
-            if not last or time.time() - float(last) >= 24 * 3600:
+            if not last or time.time() - float(last) >= BACKUP_INTERVAL_HOURS * 3600:
                 sent = await _send_backup()
                 if sent:
                     _set_meta('last_backup', time.time())
         except Exception as e:
             logger.error(f"Backup loop error: {e}")
         await asyncio.sleep(3600)
+
+# ── RESTORE (naya deploy — data wapas lao) ───────────
+def _state_is_empty():
+    return not active_users and not user_files and not approvals
+
+def _reload_state():
+    for d in (user_subscriptions, user_files, user_favorites, approvals, approvals_by_id, bot_stats):
+        d.clear()
+    active_users.clear()
+    banned_users.clear()
+    admin_ids.clear()
+    whitelist.clear()
+    join_requests_seen.clear()
+    admin_ids.update({ADMIN_ID, OWNER_ID})
+    load_data()
+    _member_cache.clear()
+    _usage_cache.clear()
+
+async def _restore_from_backup(force=False):
+    """Khali DB (naya deploy) par backup channel ke pinned backup se data wapas lao."""
+    if not BACKUP_CHANNEL_ID:
+        return False
+    if not force and not _state_is_empty():
+        return False
+    try:
+        chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+        pinned = getattr(chat, 'pinned_message', None)
+        doc = getattr(pinned, 'document', None) if pinned else None
+        if not doc:
+            logger.info("Restore: koi pinned backup nahi mila")
+            return False
+        tmp = IROTECH_DIR / 'restore_tmp.zip'
+        await bot.download(doc, destination=tmp)
+        db_restored = False
+        files_restored = 0
+        with zipfile.ZipFile(tmp) as zf:
+            for name in zf.namelist():
+                if name == 'bot_data.db':
+                    zf.extract(name, IROTECH_DIR)
+                    db_restored = True
+                elif name.startswith('upload_bots/'):
+                    zf.extract(name, BASE_DIR)
+                    files_restored += 1
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        if not db_restored:
+            logger.warning("Restore: backup me bot_data.db nahi tha")
+            return False
+        # restored files ka ownership per-user uid ko
+        try:
+            for folder in UPLOAD_BOTS_DIR.iterdir():
+                if folder.is_dir() and folder.name.isdigit():
+                    _chown_user_tree(folder, _user_uid(int(folder.name)))
+        except Exception:
+            pass
+        try:
+            os.chmod(DATABASE_PATH, 0o600)
+        except Exception:
+            pass
+        _reload_state()
+        logger.info(f"Restore complete: users={len(active_users)} files={files_restored}")
+        return True
+    except Exception as e:
+        logger.error(f"Restore failed: {e}")
+        return False
 
 async def panel_action(request):
     global bot_locked
@@ -4035,6 +4159,12 @@ async def _restore_scripts():
 
 async def main():
     logger.info("🚀 Starting Advanced File Host Bot...")
+
+    try:
+        if await _restore_from_backup():
+            logger.info("♻️ Data backup channel se restore ho gaya")
+    except Exception as e:
+        logger.error(f"Restore check error: {e}")
 
     asyncio.create_task(web_server())
     asyncio.create_task(keep_alive())
